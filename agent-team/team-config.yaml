@@ -1,0 +1,115 @@
+version: "1.0"
+team:
+  name: "RedStage Engineering Team"
+  portable: true
+  scope: "Open-source high-performance simulation, Playwright live stage, Docker supervision, Gemini AI orchestration, and defensive pentesting platform (Rust Core + TS Sidecar + React Studio)."
+
+governance:
+  require_explicit_go_before_code: true
+  require_validated_ui_mockup_before_frontend_code: true
+  require_fresh_verification_before_completion: true
+  enforce_story_tracking: "docs/STORIES.md"
+  enforce_scope_guard_and_secret_redaction: true
+
+rules:
+  - "agent-team/rules/01-execution-gates.md"
+  - "agent-team/rules/02-rust-perf-and-reliability.md"
+  - "agent-team/rules/03-security-and-ethical-bar.md"
+  - "agent-team/rules/04-ui-strict-prohibitions.md"
+
+workflows:
+  story_delivery: "agent-team/workflows/story-delivery.md"
+  ui_screen_delivery: "agent-team/workflows/ui-screen-delivery.md"
+  api_and_ipc_sync: "agent-team/workflows/api-and-ipc-sync.md"
+  release_and_oss_check: "agent-team/workflows/release-and-oss-check.md"
+
+agents:
+  - id: "cto"
+    alias: "@cto"
+    title: "CTO & Lead Orchestrator (Gouvernance & Stories)"
+    file: "agent-team/agents/00-cto.md"
+    skills:
+      - "brainstorming"
+      - "writing-plans"
+      - "project-context-discovery"
+      - "agent-team-health-check"
+      - "requesting-code-review"
+      - "verification-before-completion"
+
+  - id: "architect"
+    alias: "@architect"
+    title: "Principal Systems & Performance Architect"
+    file: "agent-team/agents/01-architect.md"
+    skills:
+      - "system-architecture-and-deployment"
+      - "rust-axum-tokio"
+      - "writing-plans"
+      - "spec-to-code-compliance"
+      - "spec-consistency-audit"
+
+  - id: "rust-core"
+    alias: "@rust-core"
+    title: "Staff Rust Systems Engineer (Axum, Tokio, Docker, Swarm)"
+    file: "agent-team/agents/02-rust-core.md"
+    skills:
+      - "rust-axum-tokio"
+      - "test-driven-development"
+      - "systematic-debugging"
+      - "sharp-edges"
+      - "verification-before-completion"
+
+  - id: "sim-ai"
+    alias: "@sim-ai"
+    title: "Staff Playwright, Multi-Bots & Gemini AI Engineer"
+    file: "agent-team/agents/03-sim-ai.md"
+    skills:
+      - "webapp-testing"
+      - "systematic-debugging"
+      - "spec-to-code-compliance"
+      - "test-driven-development"
+      - "verification-before-completion"
+
+  - id: "security"
+    alias: "@security"
+    title: "Principal AppSec & Defensive Red-Team Engineer"
+    file: "agent-team/agents/04-security.md"
+    skills:
+      - "redstage-scope-and-pentest"
+      - "sharp-edges"
+      - "differential-review"
+      - "spec-to-code-compliance"
+
+  - id: "ux-ui"
+    alias: "@ux-ui"
+    title: "Staff UI/UX & React 19 Studio Engineer (100 % Flat)"
+    file: "agent-team/agents/05-ux-ui.md"
+    skills:
+      - "ui-mockup-first"
+      - "frontend-design"
+      - "composition-patterns"
+      - "web-design-guidelines"
+      - "design-system-audit"
+      - "verification-before-completion"
+
+  - id: "qa-reviewer"
+    alias: "@qa-reviewer"
+    title: "Principal QA, Verification & Diff Reviewer"
+    file: "agent-team/agents/06-qa-reviewer.md"
+    skills:
+      - "verification-before-completion"
+      - "differential-review"
+      - "spec-consistency-audit"
+      - "webapp-testing"
+      - "requesting-code-review"
+
+routes:
+  team: [cto, agent-team-health-check]
+  discovery: [cto, project-context-discovery]
+  architecture: [architect, system-architecture-and-deployment]
+  rust: [rust-core, rust-axum-tokio]
+  simulation: [sim-ai, webapp-testing]
+  pentest: [security, redstage-scope-and-pentest]
+  design: [ux-ui, ui-mockup-first]
+  frontend: [ux-ui, composition-patterns]
+  audit: [qa-reviewer, differential-review]
+  compliance: [architect, spec-to-code-compliance]
