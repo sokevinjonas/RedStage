@@ -1,0 +1,12 @@
+[package]
+name = "redstage-store"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+rusqlite.workspace = true
+redstage-core = {path="../redstage-core"}

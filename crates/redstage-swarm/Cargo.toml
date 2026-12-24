@@ -1,0 +1,16 @@
+[package]
+name = "redstage-swarm"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+redstage-core = {path="../redstage-core"}
+serde.workspace = true

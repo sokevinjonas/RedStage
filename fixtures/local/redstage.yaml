@@ -1,0 +1,13 @@
+version: 1
+project: redstage-local
+rootDir: fixtures/local
+scope:
+  allowedHosts: ["127.0.0.1"]
+  safeMode: true
+  maxRps: 40
+targets:
+  api: http://127.0.0.1:44100
+  ws: ws://127.0.0.1:44100
+cli:
+  allowlist: ["node --version", "snapshot", "restore", "purge", "start", "restart"]
+  timeoutMs: 30000

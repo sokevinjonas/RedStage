@@ -1,0 +1,21 @@
+[package]
+name = "redstage-cli"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "redstage"
+path = "src/main.rs"
+
+[dependencies]
+redstage-docker = {path="../redstage-docker"}
+anyhow.workspace = true
+tokio.workspace = true
+redstage-server = {path="../redstage-server"}
+serde_json.workspace = true
+redstage-core = {path="../redstage-core"}
+redstage-brain = {path="../redstage-brain"}
+redstage-store = {path="../redstage-store"}
+redstage-swarm = {path="../redstage-swarm"}

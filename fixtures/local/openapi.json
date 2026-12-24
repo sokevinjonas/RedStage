@@ -1,0 +1,1 @@
+{"openapi":"3.0.3","info":{"title":"RedStage local","version":"1"},"paths":{"/health":{"get":{"responses":{"200":{"description":"Ready"}}}},"/session":{"post":{"responses":{"200":{"description":"Session"}}}}}}
