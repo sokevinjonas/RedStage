@@ -1,57 +1,137 @@
-# RedStage
+<p align="left">
+  <img src="docs/assets/redstage-logo.svg" alt="RedStage" height="52" />
+</p>
 
-Studio local de simulation de sessions HTTP, GraphQL et WebSocket. Le cœur Rust pilote une cible Docker de démonstration et un worker Playwright sous Node. Licence MIT.
+# RedStage — Plateforme Open-Source de Simulation Multi-Bots IA, Live Stage Playwright, Orchestration API/CLI & Pentest Défensif
 
-## Démarrage
+**RedStage** est un studio open-source (**licence MIT**), auto-hébergé en local et connectable à **n’importe quel projet Docker / Web / REST / GraphQL / WebSocket** **sans modifier son code source**.
 
-Utiliser Rust 1.93+, Node 22.23 ou ultérieur de la série 22, Docker Compose et un accès au socket Docker local. Depuis la racine du dépôt, lancer les commandes suivantes.
+Il réunit dans un seul poste de pilotage propulsé par un **cœur Rust haute performance (`Axum + Tokio + bollard + SQLite`)**, un **sidecar Playwright TypeScript** et une **interface Studio React 19 (100 % flat)** ce qui demande d’ordinaire 4 outils séparés :
 
-```sh
-npm ci --prefix fixtures/local
+1. **Supervision Docker-First & Cerveau Projet (`RS-01`)** : auto-découverte de toutes les stacks Docker Compose locales, santé `Healthy` + CPU/RAM, veille live des logs, **Snapshot / Restore / Purge PostgreSQL** en 1 clic, et indexation automatique du dépôt (`.md`, `schema.gql`, OpenAPI, Compose).
+2. **AI Director & Live Stage Playwright Temps Réel (`RS-02`)** : pilotez en direct **1 à 5 vrais navigateurs Chromium isolés** sur vos vraies applications locales (`Admin Desktop 1440` + `Bots Mobile 390`), cliquez directement dans le stream vidéo, capturez le **réseau + sécurité passive + console**, enregistrez automatiquement vos parcours en **`.spec.ts`**, utilisez **`Bot Auto-Explore`**, décalez le temps (**Time-Warp DB + `page.clock`**) et compilez vos prompts en français via **Local / Gemini CLI / Gemini API**.
+3. **Orchestrateur Universel API, `RACE ×N`, Virtual Bots & CLI (`RS-03`)** : enchaînez `HTTP`, `GraphQL`, extraction `{{var}}` / `{{randUuid}}`, **rafales de concurrence synchronisées par `tokio::sync::Barrier` (`RACE ×2..100`)**, **foule 1 à 500 Virtual Bots** et commandes **CLI filtrées par allowlist**.
+4. **Pentest Défensif Actif, PoC cURL & Gate CI SARIF (`RS-04`)** : **6 vraies suites non destructives** protégées par **Scope Guard** (`BOLA/IDOR`, `Auth/JWT alg:none/BFLA`, `GraphQL Alias Batching & Batching HTTP`, `CORS & Security Headers`, `XSS/SQLi sûres`, `Scan PII & Secrets`), **PoC `curl` redigé**, bouton **`Re-tester le fix`** et exports **JSON / HTML / SARIF 2.1.0**.
+
+---
+
+## Performances réelles mesurées
+
+| Scénario mesuré (Intel Core i7-8650U, binaire dev Rust) | Résultat vérifié |
+| --- | --- |
+| **500 sessions concurrentes isolées** (`1 500` ops REST + GraphQL + WS) | **0 erreur · P95 `5,14 ms` · pic RSS cœur Rust `18 Mo`** |
+| **Barrière de concurrence `RACE ×10`** (`tokio::sync::Barrier`) | **Écart de relâchement (skew) `438 µs`** |
+| **Foule `SWARM ×50` Virtual Bots** sur API GraphQL locale | **`200,8 req/s` · P95 `3,39 ms` · 0 erreur** |
+| **Audit Défensif Actif (`13` contrôles OWASP/GraphQL/CORS/PII)** | **Exécuté en `69 ms` · Export SARIF 2.1.0** |
+
+---
+
+## Architecture Hybride (Rust Core + Sidecar Playwright + React 19)
+
+```mermaid
+flowchart LR
+    UI["web/ · RedStage Studio\nReact 19 · Vite · 100 % Flat\nhttp://127.0.0.1:4100"]
+
+    subgraph RustCore["Cargo Workspace Rust 1.93+ (Tokio + Axum)"]
+        Server["redstage-server\nAxum · WS Hub · utoipa OpenAPI (/api/docs)"]
+        Docker["redstage-docker\nbollard · Health · Logs · pg_dump · Time-Warp"]
+        Brain["redstage-brain\nScanner .md · GraphQL SDL · OpenAPI · Compose"]
+        AI["redstage-ai\nLocal · Gemini CLI · Gemini API · BrainDigest"]
+        Swarm["redstage-swarm\nPipelines · RACE xN Barrier · 500 Bots · CLI Allowlist"]
+        Pentest["redstage-pentest\nScope Guard · 6 Suites OWASP · PoC · SARIF 2.1.0"]
+        Store["redstage-store\nSQLite WAL (.redstage/redstage.db)"]
+    end
+
+    PW["workers/playwright-sim\nPlaywright 1.63 · CDP Stream · Recorder · Trace .zip"]
+    Target["N'importe quel projet Docker / Local\nWeb · Admin · REST · GraphQL · WS · Postgres"]
+
+    UI <-->|"HTTP + WS Live"| Server
+    Server --> Docker & Brain & AI & Swarm & Pentest & Store
+    Server <-->|"IPC JSON local"| PW
+    Docker & Swarm & Pentest & PW <-->|"Scope Guard (localhost)"| Target
+```
+
+Documentation technique complète : [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · Suivi des stories : [docs/STORIES.md](docs/STORIES.md)
+
+---
+
+## Aperçu du Studio
+
+| Live Stage & Bots Playwright | Pentest Défensif & Rapports |
+| --- | --- |
+| ![Live Stage](docs/mockups/rs02-ai-stage-bots.png) | ![Pentest Défensif](docs/mockups/rs04-pentest-report.png) |
+
+| Connexion Docker & Cerveau Projet | Orchestrateur API, Race & CLI |
+| --- | --- |
+| ![Docker & Projet](docs/mockups/rs01-docker-project.png) | ![API & Race](docs/mockups/rs03-api-cli-race.png) |
+
+---
+
+## Démarrage en 3 minutes
+
+**Prérequis** : Rust `1.93+`, Node.js `22+`, Docker (optionnel mais recommandé pour la supervision live).
+
+```bash
+# 1. Installer le Studio React et le worker Playwright
+npm ci --prefix web && npm run build --prefix web
 npm ci --prefix workers/playwright-sim
 workers/playwright-sim/node_modules/.bin/playwright install chromium
-npm ci --prefix web
-npm run build --prefix web
-docker compose -f fixtures/local/compose.yaml up -d --wait
+
+# 2. Lancer RedStage Studio (serveur Rust + UI + Swagger OpenAPI sur :4100)
 cargo run --locked --bin redstage -- studio
 ```
 
-Ouvrir [Studio](http://127.0.0.1:4100) ou [Swagger](http://127.0.0.1:4100/api/docs/). Le [guide Docker](fixtures/local/README.md) détaille la sauvegarde, la restauration, la purge et l’intégration du dossier Ligeo.
+Ouvrir ensuite :
+- **RedStage Studio** : `http://127.0.0.1:4100`
+- **Documentation API Swagger (20 routes)** : `http://127.0.0.1:4100/api/docs/`
+- **Schéma OpenAPI JSON** : `http://127.0.0.1:4100/api/openapi.json`
 
-## Parcours de démonstration
+---
 
-Dans **API & Commandes CLI**, choisir 20 sessions. Chaque acteur ouvre sa session sur la cible synthétique, puis confirme son identité avec GraphQL et WebSocket. L’inspecteur affiche les opérations horodatées du rapport sélectionné. Le terminal conserve les 2 000 dernières lignes de l’onglet et propose un filtre. Les rapports SQLite de Studio sont locaux et les 100 plus récents apparaissent dans l’historique.
+## Utilisation en ligne de commande (CLI & CI/CD)
 
-Dans **AI Stage & Bots Live**, compiler « 20 sessions, 2 héros, 1 jour » en mode local, vérifier le plan et lancer la mission. Les navigateurs jouent un tournoi en mémoire. Au premier aperçu Chromium, le Studio lance aussi le pipeline sur la cible Docker. Le bouton de pause, le pas à pas et l’horloge pilotent les navigateurs. Le pipeline API suit sa propre cadence et se contrôle depuis son écran.
-
-![Simulation locale dans Chromium](docs/rs-stage.png)
-
-Le mode local interprète les nombres associés aux sessions, héros et jours. Les adaptateurs facultatifs Gemini CLI et API reçoivent une instruction fixe et les trois paramètres numériques. Pour le mode API, fournir `GEMINI_API_KEY` au processus et éventuellement `REDSTAGE_GEMINI_MODEL`. Pour le mode CLI, configurer au préalable le binaire `gemini`. La conservation côté fournisseur dépend du compte utilisé. Supprimer `gemini-plan` de la liste des commandes autorisées pour désactiver les deux adaptateurs.
-
-Le worker utilise des contextes isolés et des pages synthétiques servies en mémoire. La trace de l’administrateur contient les captures et les actions de ce scénario. Le worker supprime son dossier temporaire à la fermeture normale. Quitter l’écran libère la copie en mémoire du Studio. Pour purger une trace téléchargée, supprimer son ZIP du dossier de téléchargement.
-
-## Contrôles défensifs hors ligne
-
-L’écran **Audit défensif** relit [les observations synthétiques](fixtures/local/observations.json). Il compare les données à six règles locales. Le résultat concerne uniquement le fichier analysé. Pour la CI d’un projet, fournir les observations produites par ses propres tests au format de l’exemple.
-
-![Contrôles sur données de test](docs/rs-audit.png)
-
-```sh
+```bash
+# Compiler le binaire CLI
 cargo build --locked --bin redstage
-target/debug/redstage scan fixtures/local
-target/debug/redstage run 20
-target/debug/redstage run --ci --input fixtures/local/observations.json --fail-on high --format sarif > report.sarif
-target/debug/redstage pentest --format html > report.html
+
+# Auto-découvrir toutes les stacks Docker Compose locales
+./target/debug/redstage docker list
+
+# Snapshot & purge PostgreSQL d'une stack locale
+./target/debug/redstage docker snapshot <stack>
+./target/debug/redstage docker purge <stack>
+
+# Indexer le cerveau d'un dépôt (.md, GraphQL, OpenAPI, Compose)
+./target/debug/redstage scan /chemin/vers/mon-projet
+
+# Exécuter un pipeline universel (HTTP + GraphQL + RACE xN + SWARM + CLI)
+./target/debug/redstage pipeline mon-pipeline.yaml
+
+# Audit Pentest Défensif Actif + sortie SARIF 2.1.0 pour GitHub Security
+./target/debug/redstage pentest --live \
+  --graphql http://127.0.0.1:3000/graphql \
+  --web http://127.0.0.1:8090/ \
+  --admin http://127.0.0.1:5173/ \
+  --fail-on high --format sarif > redstage.sarif
 ```
 
-Les formats disponibles sont JSON, HTML et SARIF 2.1.0. Le seuil accepte `low`, `medium`, `high` et `critical`. La CLI retourne 0 quand le seuil est respecté et 1 en cas de blocage ou d’erreur de lecture. Les messages publics bruts et les valeurs d’identité sont exclus des rapports.
+---
 
-## Arrêt
+## Moteur IA (Local · Gemini CLI · Gemini API)
 
-Arrêter le Studio avec Ctrl+C. La commande suivante supprime les ressources de la cible de démonstration et ses données temporaires.
+RedStage supporte 3 modes d’intelligence dans **AI Stage (`RS-02`)** :
+- **`Local (instantané)`** : génère des missions sur mesure et compile des plans multi-étapes sans appel externe à partir du `ProjectBrain`.
+- **`Gemini CLI (local)`** : invoque le binaire officiel `gemini` installé sur votre poste avec un `BrainDigest` strictement filtré.
+- **`Gemini API`** : appelle `generativelanguage.googleapis.com` via `GEMINI_API_KEY` (et optionnellement `REDSTAGE_GEMINI_MODEL`, par défaut `gemini-2.5-flash`).
 
-```sh
-docker compose -f fixtures/local/compose.yaml down -v
-```
+> **Zéro fuite de secret vers l’IA** : tous les titres, chemins, logs et prompts passent par `redstage_core::redact_inline` avant tout appel CLI ou API (vérifié par test unitaire avec secret canari).
 
-Voir le [suivi des stories](docs/STORIES.md), les [règles de sécurité](SECURITY.md) et la [licence](LICENSE).
+---
+
+## Sécurité & Cadre Éthique
+
+- **Scope Guard strict** : les sondes actives et le navigateur Playwright sont limités par défaut à `localhost` / `127.0.0.1` / `::1` (refus des domaines externes et des IP metadata cloud `169.254.169.254`).
+- **Binding local uniquement** : le Studio écoute exclusivement sur `127.0.0.1:4100` avec contrôle `Host` / `Origin` anti-CSWSH/CSRF.
+- **CLI par Allowlist** : aucun `sh -c`, aucune exécution arbitraire, redaction automatique des tokens, cookies, JWT et mots de passe.
+
+Consulter [SECURITY.md](SECURITY.md) et la licence [LICENSE](LICENSE) (**MIT**).

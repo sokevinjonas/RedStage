@@ -8,6 +8,169 @@ pub struct Mission {
     provider: String,
 }
 
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AiSuggestRequest {
+    #[serde(default)]
+    pub stack: Option<String>,
+    #[serde(default = "default_ai_provider")]
+    pub provider: String,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AiCompileRequest {
+    #[serde(default)]
+    pub stack: Option<String>,
+    #[serde(default = "default_ai_provider")]
+    pub provider: String,
+    pub prompt: String,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AiDiagnoseRequest {
+    #[serde(default = "default_ai_provider")]
+    pub provider: String,
+    pub error_text: String,
+    #[serde(default)]
+    pub docker_logs: Vec<String>,
+    #[serde(default)]
+    pub target_url: Option<String>,
+}
+
+fn default_ai_provider() -> String {
+    "local".into()
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/ai/suggest",
+    request_body = AiSuggestRequest,
+    responses((status = 200, body = Object), (status = 404), (status = 422))
+)]
+pub async fn ai_suggest(
+    State(app): State<App>,
+    Json(req): Json<AiSuggestRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let Some((name, root)) = resolve_root(&app, req.stack.as_deref(), None).await else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Projet introuvable pour générer des suggestions." })),
+        ));
+    };
+    let brain = tokio::task::spawn_blocking(move || redstage_brain::scan(&root))
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Échec scan projet" })),
+            )
+        })?
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Échec lecture projet" })),
+            )
+        })?;
+    let suggestions = redstage_ai::suggest_missions(&app.project, &name, &brain, &req.provider)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({ "error": redstage_core::redact_inline(&e.to_string()) })),
+            )
+        })?;
+    let _ = app.events.send(format!(
+        "[AI-DIRECTOR] {} suggestions générées pour {} ({})",
+        suggestions.len(),
+        name,
+        req.provider
+    ));
+    Ok(Json(json!({
+        "project": name,
+        "provider": req.provider,
+        "suggestions": suggestions
+    })))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/ai/compile",
+    request_body = AiCompileRequest,
+    responses((status = 200, body = Object), (status = 404), (status = 422))
+)]
+pub async fn ai_compile(
+    State(app): State<App>,
+    Json(req): Json<AiCompileRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let Some((name, root)) = resolve_root(&app, req.stack.as_deref(), None).await else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Projet introuvable pour compiler la mission." })),
+        ));
+    };
+    let brain = tokio::task::spawn_blocking(move || redstage_brain::scan(&root))
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Échec scan projet" })),
+            )
+        })?
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Échec lecture projet" })),
+            )
+        })?;
+    let mission =
+        redstage_ai::compile_mission(&app.project, &name, &brain, &req.provider, &req.prompt)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({ "error": redstage_core::redact_inline(&e.to_string()) })),
+                )
+            })?;
+    let _ = app.events.send(format!(
+        "[AI-PLAN] {} ({})",
+        mission.summary, mission.provider
+    ));
+    Ok(Json(json!(mission)))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/ai/diagnose",
+    request_body = AiDiagnoseRequest,
+    responses((status = 200, body = Object), (status = 422))
+)]
+pub async fn ai_diagnose(
+    State(app): State<App>,
+    Json(req): Json<AiDiagnoseRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let diag = redstage_ai::diagnose_issue(
+        &app.project,
+        &req.provider,
+        &req.error_text,
+        &req.docker_logs,
+        req.target_url.as_deref(),
+    )
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "error": redstage_core::redact_inline(&e.to_string()) })),
+        )
+    })?;
+    let _ = app.events.send(format!(
+        "[AI-DIAG] Sévérité {} · {}",
+        diag.severity, diag.root_cause
+    ));
+    Ok(Json(json!(diag)))
+}
+
 #[utoipa::path(post,path="/api/plan",request_body=Mission,responses((status=200,body=Object),(status=422)))]
 pub async fn plan(
     State(app): State<App>,

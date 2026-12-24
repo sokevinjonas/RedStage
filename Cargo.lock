@@ -1320,6 +1320,7 @@ name = "redstage-ai"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "redstage-brain",
  "redstage-core",
  "regex",
  "reqwest",

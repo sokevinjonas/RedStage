@@ -10,6 +10,7 @@ import {
   Monitor,
   Play,
   Smartphone,
+  Sparkles,
   Square,
   Zap,
 } from "lucide-react";
@@ -66,6 +67,43 @@ type RecordedStep = {
   url: string;
   code: string;
 };
+type AiSuggestion = {
+  id: string;
+  category: string;
+  title: string;
+  prompt: string;
+  actors: number;
+  heroes: number;
+  days: number;
+  modules: string[];
+};
+type AiPhase = {
+  index: number;
+  actor: string;
+  kind: string;
+  title: string;
+  detail: string;
+  endpoint: string | null;
+};
+type CompiledMission = {
+  provider: string;
+  projectName: string;
+  summary: string;
+  actors: number;
+  heroes: number;
+  days: number;
+  useTimeWarp: boolean;
+  runPentest: boolean;
+  phases: AiPhase[];
+  suggestedPipeline?: unknown;
+};
+type AiDiagnosis = {
+  provider: string;
+  severity: string;
+  rootCause: string;
+  suggestedFix: string;
+  checks: string[];
+};
 
 export function Stage({
   stack,
@@ -89,6 +127,14 @@ export function Stage({
   const [timewarpDays, setTimewarpDays] = useState(1);
   const [timewarpInfo, setTimewarpInfo] = useState("");
   const [timewarpBusy, setTimewarpBusy] = useState(false);
+
+  // AI Mission Director state (contextual to active stack's ProjectBrain)
+  const [aiProvider, setAiProvider] = useState("local");
+  const [aiPrompt, setAiPrompt] = useState("");
+  const [aiSuggestions, setAiSuggestions] = useState<AiSuggestion[]>([]);
+  const [aiMission, setAiMission] = useState<CompiledMission>();
+  const [aiDiagnosis, setAiDiagnosis] = useState<AiDiagnosis>();
+  const [aiBusy, setAiBusy] = useState(false);
 
   // Synthetic mission state
   const [prompt, setPrompt] = useState(suggestions[0]);
@@ -117,6 +163,99 @@ export function Stage({
     },
     [],
   );
+
+  async function loadAiSuggestions(selectedProvider = aiProvider) {
+    setAiBusy(true);
+    try {
+      const res = await fetch("/api/ai/suggest", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ stack, provider: selectedProvider }),
+      });
+      if (!res.ok) throw Error();
+      const data = await res.json();
+      setAiSuggestions(data.suggestions ?? []);
+      if (!aiPrompt && data.suggestions?.[0]?.prompt) {
+        setAiPrompt(data.suggestions[0].prompt);
+      }
+    } catch {
+      setMessage("Impossible de générer les suggestions IA pour " + stack);
+    } finally {
+      setAiBusy(false);
+    }
+  }
+
+  useEffect(() => {
+    loadAiSuggestions("local");
+  }, [stack]);
+
+  async function compileAiMission(overridePrompt?: string) {
+    const text = (overridePrompt ?? aiPrompt).trim();
+    if (!text) return;
+    setAiBusy(true);
+    setMessage("");
+    try {
+      const res = await fetch("/api/ai/compile", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ stack, provider: aiProvider, prompt: text }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setMessage(data.error || "Compilation IA refusée.");
+        return;
+      }
+      setAiMission(data);
+      setLiveHeroes(Math.max(1, Math.min(5, data.heroes || 2)));
+      if (data.days > 0) setTimewarpDays(data.days);
+    } catch {
+      setMessage("Impossible de joindre le compilateur IA.");
+    } finally {
+      setAiBusy(false);
+    }
+  }
+
+  async function runCompiledPipeline() {
+    if (!aiMission?.suggestedPipeline) return;
+    try {
+      const res = await fetch("/api/pipeline/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(aiMission.suggestedPipeline),
+      });
+      if (res.ok) {
+        setMessage("Pipeline IA lancé en arrière-plan (voir Terminal Live & RS-03).");
+      } else {
+        const err = await res.json().catch(() => ({}));
+        setMessage(err.error || "Pipeline refusé.");
+      }
+    } catch {
+      setMessage("Erreur de lancement du pipeline IA.");
+    }
+  }
+
+  async function runAiDiagnosis() {
+    const errSummary =
+      consoleLogs[0]?.text ||
+      network.find((n) => n.status >= 400 || n.flag !== "OK")?.path ||
+      "Analyse santé générale de la session";
+    setAiBusy(true);
+    try {
+      const res = await fetch("/api/ai/diagnose", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: aiProvider,
+          errorText: errSummary,
+          dockerLogs: logs.slice(-10),
+          targetUrl: current?.url || targetUrl,
+        }),
+      });
+      if (res.ok) setAiDiagnosis(await res.json());
+    } finally {
+      setAiBusy(false);
+    }
+  }
 
   function sendRaw(payload: string | object) {
     if (socket.current?.readyState === WebSocket.OPEN) {
@@ -345,7 +484,123 @@ export function Stage({
   return (
     <>
       <article className="mission">
-        <div className="toolbar">
+        <div className="aiDirectorBox">
+          <div className="toolbar">
+            <span className="badge badge-race">
+              <Sparkles /> AI Director ({stack})
+            </span>
+            <input
+              aria-label="Prompt Mission IA"
+              placeholder="Décris ta simulation en français (ex. L'admin crée une saison, 100 joueurs s'inscrivent, Time-Warp +4j...)"
+              value={aiPrompt}
+              disabled={aiBusy}
+              onChange={(e) => setAiPrompt(e.target.value)}
+            />
+            <select
+              aria-label="Moteur IA"
+              value={aiProvider}
+              disabled={aiBusy}
+              onChange={(e) => setAiProvider(e.target.value)}
+            >
+              <option value="local">Local (instantané)</option>
+              <option value="gemini-cli">Gemini CLI (local)</option>
+              <option value="gemini-api">Gemini API</option>
+            </select>
+            <button
+              type="button"
+              disabled={aiBusy}
+              onClick={() => loadAiSuggestions(aiProvider)}
+            >
+              <Sparkles /> Suggestions IA
+            </button>
+            <button
+              type="button"
+              className="primary"
+              disabled={aiBusy || !aiPrompt.trim()}
+              onClick={() => compileAiMission()}
+            >
+              {aiBusy ? "Analyse…" : "Compiler la mission"}
+            </button>
+          </div>
+
+          {aiSuggestions.length > 0 && (
+            <div className="aiSuggestionsRow">
+              {aiSuggestions.map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  className="miniBtn"
+                  disabled={aiBusy}
+                  onClick={() => {
+                    setAiPrompt(s.prompt);
+                    compileAiMission(s.prompt);
+                  }}
+                >
+                  {s.title}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {aiMission && (
+            <div className="compiledBox">
+              <div className="dockerHeader" style={{ marginBottom: 8 }}>
+                <div>
+                  <strong>{aiMission.summary}</strong>
+                  <small style={{ display: "block", marginTop: 2 }}>
+                    Moteur : {aiMission.provider} · Time-Warp :{" "}
+                    {aiMission.useTimeWarp ? `+${aiMission.days}j` : "Non"} ·
+                    Pentest : {aiMission.runPentest ? "Oui" : "Non"}
+                  </small>
+                </div>
+                <div className="headActions">
+                  {Boolean(aiMission.suggestedPipeline) && (
+                    <button
+                      type="button"
+                      className="miniBtn"
+                      onClick={runCompiledPipeline}
+                    >
+                      <Play /> Exécuter étapes API/Swarm
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="miniBtn"
+                    disabled={aiBusy}
+                    onClick={runAiDiagnosis}
+                  >
+                    Diagnostic IA
+                  </button>
+                </div>
+              </div>
+              <div className="aiPhasesGrid">
+                {aiMission.phases.map((ph) => (
+                  <section key={ph.index} className="outcomeCard">
+                    <div className="outcomeTop">
+                      <span className="badge">{ph.kind.toUpperCase()}</span>
+                      <strong>
+                        {ph.index}. {ph.title}
+                      </strong>
+                    </div>
+                    <p style={{ marginTop: 4 }}>{ph.detail}</p>
+                  </section>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {aiDiagnosis && (
+            <section className="fixBox" style={{ marginTop: 8 }}>
+              <strong>
+                Diagnostic IA ({aiDiagnosis.provider} · {aiDiagnosis.severity})
+              </strong>
+              <p style={{ marginTop: 4 }}>{aiDiagnosis.rootCause}</p>
+              <code>Correctif : {aiDiagnosis.suggestedFix}</code>
+            </section>
+          )}
+        </div>
+
+        <div className="toolbar" style={{ marginTop: 12 }}>
           <div className="modeSwitch" style={{ marginTop: 0 }}>
             <button
               type="button"

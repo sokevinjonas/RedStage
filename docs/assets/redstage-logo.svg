@@ -1,0 +1,11 @@
+<svg width="260" height="56" viewBox="0 0 260 56" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <rect x="0" y="4" width="48" height="48" rx="12" fill="#C81E3A"/>
+  <path d="M13 19V15C13 13.8954 13.8954 13 15 13H19" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round"/>
+  <path d="M29 13H33C34.1046 13 35 13.8954 35 15V19" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round"/>
+  <path d="M35 37V41C35 42.1046 34.1046 43 33 43H29" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round"/>
+  <path d="M19 43H15C13.8954 43 13 42.1046 13 41V37" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round"/>
+  <polygon points="21,21 32,28 21,35" fill="#FFFFFF"/>
+  <text x="64" y="34" fill="#14171D" font-family="Inter, Ubuntu Sans, system-ui, sans-serif" font-size="28" font-weight="800" letter-spacing="-0.8">RedStage</text>
+  <rect x="198" y="15" width="54" height="22" rx="6" fill="#FDF2F4" stroke="#F5C2CB" stroke-width="1"/>
+  <text x="225" y="30" text-anchor="middle" fill="#C81E3A" font-family="monospace" font-size="11" font-weight="700">MIT OSS</text>
+</svg>

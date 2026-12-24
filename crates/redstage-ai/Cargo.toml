@@ -13,3 +13,4 @@ tokio.workspace = true
 reqwest = {workspace = true, features=["rustls-tls"]}
 regex.workspace = true
 redstage-core = {path="../redstage-core"}
+redstage-brain = {path="../redstage-brain"}

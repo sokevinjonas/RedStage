@@ -605,6 +605,9 @@ async fn local(req: Request, next: Next) -> Response {
         history,
         report,
         studio::plan,
+        studio::ai_suggest,
+        studio::ai_compile,
+        studio::ai_diagnose,
         studio::audit,
         studio::pentest_run,
         studio::pentest_export,
@@ -615,6 +618,9 @@ async fn local(req: Request, next: Next) -> Response {
         DockerActionRequest,
         WorkspaceUpsertRequest,
         studio::TimeWarpRequest,
+        studio::AiSuggestRequest,
+        studio::AiCompileRequest,
+        studio::AiDiagnoseRequest,
         studio::Mission
     ))
 )]
@@ -644,6 +650,9 @@ pub async fn serve(config: Project) -> anyhow::Result<()> {
     });
     let router = Router::new()
         .route("/api/plan", post(studio::plan))
+        .route("/api/ai/suggest", post(studio::ai_suggest))
+        .route("/api/ai/compile", post(studio::ai_compile))
+        .route("/api/ai/diagnose", post(studio::ai_diagnose))
         .route("/api/audit/{format}", get(studio::audit))
         .route("/api/pentest/run", post(studio::pentest_run))
         .route("/api/pentest/export/{format}", get(studio::pentest_export))

@@ -823,3 +823,31 @@ header .headActions {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+.aiDirectorBox {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid #e2e6ed;
+}
+.aiSuggestionsRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.compiledBox {
+  background: #f8f9fb;
+  border: 1px solid #e2e6ed;
+  border-radius: 8px;
+  padding: 12px;
+}
+.aiPhasesGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+@media (max-width: 960px) {
+  .aiPhasesGrid {
+    grid-template-columns: 1fr;
+  }
+}
