@@ -496,7 +496,12 @@ function Studio() {
           }
         >
           {screen === "stage" ? (
-            <Stage docker={rows} logs={logs} running={running} />
+            <Stage
+              stack={stack}
+              docker={rows}
+              logs={logs}
+              running={running}
+            />
           ) : screen === "audit" ? (
             <Audit />
           ) : (

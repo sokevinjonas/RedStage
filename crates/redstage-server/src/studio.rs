@@ -23,6 +23,57 @@ pub async fn plan(
     Ok(Json(json!(plan)))
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/pentest/run",
+    request_body = Object,
+    responses((status = 200, body = Object), (status = 400))
+)]
+pub async fn pentest_run(
+    State(app): State<App>,
+    Json(target): Json<redstage_pentest::LivePentestTarget>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    match redstage_pentest::run_live_audit(&target, Some(app.events.clone())).await {
+        Ok(report) => {
+            *app.last_pentest.lock().await = Some(report.clone());
+            Ok(Json(json!(report)))
+        }
+        Err(err) => {
+            let msg = redstage_core::redact_inline(&err.to_string());
+            let _ = app.events.send(format!("[PENTEST] Refusé · {msg}"));
+            Err((StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))))
+        }
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/pentest/export/{format}",
+    params(("format" = String, Path)),
+    responses((status = 200, body = String), (status = 404), (status = 422))
+)]
+pub async fn pentest_export(
+    State(app): State<App>,
+    Path(format): Path<String>,
+) -> Result<Response, StatusCode> {
+    let guard = app.last_pentest.lock().await;
+    let Some(report) = guard.as_ref() else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let rendered = redstage_pentest::render_live(report, &format)
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    let mime = if format == "html" {
+        "text/html; charset=utf-8"
+    } else {
+        "application/json"
+    };
+    Ok((
+        [("content-type", mime), ("cache-control", "no-store")],
+        rendered,
+    )
+        .into_response())
+}
+
 #[utoipa::path(get,path="/api/audit/{format}",params(("format"=String,Path)),responses((status=200,body=String),(status=422)))]
 pub async fn audit(
     State(app): State<App>,
@@ -64,23 +115,109 @@ pub async fn audit(
         .into_response())
 }
 
-#[derive(Deserialize)]
-pub struct Options {
-    heroes: u8,
-    days: u8,
+#[derive(Deserialize, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TimeWarpRequest {
+    pub stack: String,
+    pub days: i32,
+    #[serde(default)]
+    pub db_container: Option<String>,
 }
 
-#[utoipa::path(get,path="/ws/stage",params(("heroes"=u8,Query),("days"=u8,Query)),responses((status=101),(status=400),(status=409)))]
+#[utoipa::path(
+    post,
+    path = "/api/docker/timewarp",
+    request_body = TimeWarpRequest,
+    responses((status = 200, body = Object), (status = 400))
+)]
+pub async fn timewarp(
+    State(app): State<App>,
+    Json(req): Json<TimeWarpRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _ = app.events.send(format!(
+        "[TIME-WARP] Décalage temporel {}j demandé sur {}...",
+        req.days, req.stack
+    ));
+    match redstage_docker::timewarp_postgres(&req.stack, req.days, req.db_container.as_deref())
+        .await
+    {
+        Ok(res) => {
+            let _ = app.events.send(format!(
+                "[TIME-WARP] {} · {}j appliqué sur {} ({} ligne(s) mise(s) à jour)",
+                res.project, res.days_shifted, res.db_container, res.total_rows
+            ));
+            Ok(Json(json!(res)))
+        }
+        Err(err) => {
+            let msg = redstage_core::redact_inline(&err.to_string());
+            let _ = app.events.send(format!("[TIME-WARP] Échec · {msg}"));
+            Err((StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Options {
+    #[serde(default = "default_heroes")]
+    heroes: u8,
+    #[serde(default)]
+    days: u8,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    target_url: Option<String>,
+    #[serde(default)]
+    admin_url: Option<String>,
+}
+
+fn default_heroes() -> u8 {
+    2
+}
+
+#[utoipa::path(
+    get,
+    path = "/ws/stage",
+    params(
+        ("heroes" = u8, Query),
+        ("days" = u8, Query),
+        ("mode" = Option<String>, Query),
+        ("targetUrl" = Option<String>, Query),
+        ("adminUrl" = Option<String>, Query)
+    ),
+    responses((status = 101), (status = 400), (status = 409))
+)]
 pub async fn stage(
     State(app): State<App>,
     Query(options): Query<Options>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, StatusCode> {
-    if !(2..=5).contains(&options.heroes)
+    let live_mode = options.mode.as_deref() == Some("live")
+        || options
+            .target_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty());
+    let min_heroes = if live_mode { 1 } else { 2 };
+    if !(min_heroes..=5).contains(&options.heroes)
         || options.days > 30
         || !app.project.cli.allowlist.iter().any(|s| s == "stage")
     {
         return Err(StatusCode::BAD_REQUEST);
+    }
+    let scope = redstage_core::Scope::local_only(60);
+    if live_mode {
+        let Some(ref target) = options.target_url else {
+            return Err(StatusCode::BAD_REQUEST);
+        };
+        if scope.check(target.trim()).is_err() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        if let Some(ref adm) = options.admin_url
+            && !adm.trim().is_empty()
+            && scope.check(adm.trim()).is_err()
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
     }
     let guard = app
         .stage
@@ -88,18 +225,18 @@ pub async fn stage(
         .try_lock_owned()
         .map_err(|_| StatusCode::CONFLICT)?;
     Ok(ws
-        .max_message_size(128)
+        .max_message_size(4096)
         .on_upgrade(move |mut socket| async move {
             let _guard = guard;
             let outcome = tokio::time::timeout(
-                Duration::from_secs(300),
-                bridge(&mut socket, options, app.events.clone()),
+                Duration::from_secs(600),
+                bridge(&mut socket, options, live_mode, app.events.clone()),
             )
             .await;
             if !matches!(outcome, Ok(Ok(()))) {
                 let _ = app
                     .events
-                    .send("Stage · Déconnexion ou arrêt du worker".into());
+                    .send("[STAGE] Déconnexion ou arrêt du worker Playwright".into());
                 let _ = socket
                     .send(Message::Text(
                         r#"{"error":"Stage indisponible ou délai dépassé"}"#.into(),
@@ -109,17 +246,73 @@ pub async fn stage(
         }))
 }
 
+fn validate_stage_command(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if matches!(
+        trimmed,
+        "pause"
+            | "step"
+            | "resume"
+            | "day"
+            | "stop"
+            | "actor 0"
+            | "actor 1"
+            | "actor 2"
+            | "actor 3"
+            | "actor 4"
+    ) {
+        return Some(trimmed.to_string());
+    }
+    if trimmed.starts_with('{') {
+        let parsed: Value = serde_json::from_str(trimmed).ok()?;
+        let cmd = parsed.get("cmd")?.as_str()?;
+        if !matches!(
+            cmd,
+            "click"
+                | "type"
+                | "goto"
+                | "scroll"
+                | "viewport"
+                | "bot_explore"
+                | "aria"
+                | "record_start"
+                | "record_stop"
+                | "pause"
+                | "resume"
+                | "step"
+                | "day"
+                | "actor"
+                | "stop"
+        ) {
+            return None;
+        }
+        if cmd == "goto" {
+            let url = parsed.get("url")?.as_str()?;
+            redstage_core::Scope::local_only(60).check(url).ok()?;
+        }
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
 async fn bridge(
     socket: &mut axum::extract::ws::WebSocket,
     options: Options,
+    live_mode: bool,
     events: broadcast::Sender<String>,
 ) -> anyhow::Result<()> {
+    let mode_arg = if live_mode { "live" } else { "synthetic" };
+    let target_arg = options.target_url.unwrap_or_default();
+    let admin_arg = options.admin_url.unwrap_or_default();
     let mut child = tokio::process::Command::new("node")
         .args([
             "--experimental-strip-types",
             "workers/playwright-sim/stage.ts",
             &options.heroes.to_string(),
             &options.days.to_string(),
+            mode_arg,
+            &target_arg,
+            &admin_arg,
         ])
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -142,25 +335,50 @@ async fn bridge(
         tokio::select! {
             line = lines.next_line() => {
                 let Some(line) = line? else { break };
-                let event:Value = serde_json::from_str(&line)?;
+                let event: Value = serde_json::from_str(&line)?;
                 if let Some(text) = event["log"].as_str() {
-                    let _ = events.send(format!("Stage · {}",redstage_core::redact(text)));
+                    let _ = events.send(format!("[STAGE] {}", redstage_core::redact_inline(text)));
+                }
+                if let Some(net) = event.get("network")
+                    && let (Some(method), Some(path), Some(status)) = (
+                        net.get("method").and_then(Value::as_str),
+                        net.get("path").and_then(Value::as_str),
+                        net.get("status").and_then(Value::as_u64),
+                    )
+                {
+                    let flag = net.get("flag").and_then(Value::as_str).unwrap_or("OK");
+                    if status >= 400 || flag != "OK" {
+                        let _ = events.send(format!(
+                            "[STAGE-NET] {method} {} → {status} ({flag})",
+                            redstage_core::redact_inline(path)
+                        ));
+                    }
+                }
+                if let Some(con) = event.get("console")
+                    && let (Some(level), Some(text)) = (
+                        con.get("level").and_then(Value::as_str),
+                        con.get("text").and_then(Value::as_str),
+                    )
+                {
+                    let _ = events.send(format!(
+                        "[STAGE-CONSOLE:{level}] {}",
+                        redstage_core::redact_inline(text)
+                    ));
                 }
                 done = event["done"] == true;
                 if done {
-                    let _ = events.send("Stage · Fin du parcours navigateur".into());
+                    let _ = events.send("[STAGE] Fin de la session Playwright".into());
                 }
                 if socket.send(Message::Text(line.into())).await.is_err() || done { break }
             }
             incoming = socket.recv() => {
                 match incoming {
-                    Some(Ok(Message::Text(cmd))) if matches!(cmd.as_str(),
-                        "pause"|"step"|"resume"|"day"|"stop"|"actor 0"|"actor 1"|"actor 2"|"actor 3"|"actor 4"
-                    ) => {
-                        input.write_all(format!("{cmd}\n").as_bytes()).await?;
-                        let _ = events.send(format!("Stage · {cmd}"));
+                    Some(Ok(Message::Text(cmd))) => {
+                        if let Some(valid) = validate_stage_command(cmd.as_str()) {
+                            input.write_all(format!("{valid}\n").as_bytes()).await?;
+                        }
                     }
-                    Some(Ok(Message::Ping(_)|Message::Pong(_))) => continue,
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                     _ => break
                 }
             }

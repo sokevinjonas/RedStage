@@ -1,33 +1,148 @@
-import { chromium, type Page } from "playwright";
+import { chromium, type BrowserContext, type CDPSession, type Page } from "playwright";
 import { createInterface } from "node:readline";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
+// Args: <heroes> <days> [mode=synthetic|live] [targetUrl] [adminUrl]
 const count = Number(process.argv[2]);
 const days = Number(process.argv[3]);
+const mode = process.argv[4] === "live" ? "live" : "synthetic";
+const targetUrl = process.argv[5] || "";
+const adminUrl = process.argv[6] || "";
+
 if (
   !Number.isInteger(count) ||
-  count < 2 ||
+  count < 1 ||
   count > 5 ||
   !Number.isInteger(days) ||
   days < 0 ||
   days > 30
-)
-  throw Error("Plan invalide");
-const send = (data: object) =>
-  process.stdout.write(JSON.stringify(data) + "\n");
+) {
+  throw Error("Plan invalide (1-5 acteurs, 0-30 jours)");
+}
+
+function isLocalUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    const host = parsed.hostname.replace(/^\[|\]$/g, "");
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "ws:") &&
+      (host === "localhost" || host === "127.0.0.1" || host === "::1") &&
+      !parsed.username &&
+      !parsed.password
+    );
+  } catch {
+    return false;
+  }
+}
+
+if (mode === "live") {
+  if (!isLocalUrl(targetUrl)) {
+    throw Error("Scope Guard: targetUrl locale requise (http://localhost|127.0.0.1)");
+  }
+  if (adminUrl && !isLocalUrl(adminUrl)) {
+    throw Error("Scope Guard: adminUrl locale requise");
+  }
+}
+
+function redactText(input: string): string {
+  return input
+    .replace(/(bearer\s+)[a-z0-9._\-+/=]+/gi, "$1***REDACTED***")
+    .replace(/eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]+/g, "***REDACTED***")
+    .replace(/((?:password|secret|token|pinhash|twofasecret|api[_-]?key)\s*[:=]\s*)([^\s,;'"}\]]+)/gi, "$1***REDACTED***");
+}
+
+const send = (data: object) => process.stdout.write(JSON.stringify(data) + "\n");
+
+type RecordedStep = {
+  index: number;
+  actor: number;
+  action: string;
+  target: string;
+  value?: string;
+  url: string;
+  code: string;
+  atMs: number;
+};
+
+type CommandItem =
+  | { cmd: "click"; x: number; y: number }
+  | { cmd: "type"; text: string; submit?: boolean }
+  | { cmd: "goto"; url: string }
+  | { cmd: "scroll"; dy: number }
+  | { cmd: "viewport"; preset: "mobile" | "desktop" }
+  | { cmd: "bot_explore" }
+  | { cmd: "aria" }
+  | { cmd: "record_start" }
+  | { cmd: "record_stop" };
+
+const queue: CommandItem[] = [];
+const recorded: RecordedStep[] = [];
+let recording = false;
+let paused = false;
+let stopped = false;
+let single = false;
+let selected = 0;
+let extraDays = 0;
+let virtualDaysOffset = days;
+
 const inputs = createInterface({ input: process.stdin });
-let paused = false,
-  stopped = false,
-  single = false,
-  selected = 0,
-  extraDays = 0;
 inputs.on("close", () => {
   stopped = true;
 });
-inputs.on("line", (line) => {
+inputs.on("line", (rawLine) => {
+  const line = rawLine.trim();
+  if (!line) return;
+  if (line.startsWith("{")) {
+    try {
+      const msg = JSON.parse(line) as Record<string, unknown>;
+      const cmd = String(msg.cmd ?? "");
+      if (cmd === "stop") stopped = true;
+      else if (cmd === "pause") paused = true;
+      else if (cmd === "resume") paused = false;
+      else if (cmd === "step") {
+        paused = true;
+        single = true;
+      } else if (cmd === "day") {
+        extraDays++;
+      } else if (cmd === "actor") {
+        const idx = Number(msg.index);
+        if (Number.isInteger(idx) && idx >= 0 && idx < count) selected = idx;
+      } else if (cmd === "click") {
+        const x = Number(msg.x);
+        const y = Number(msg.y);
+        if (Number.isFinite(x) && Number.isFinite(y)) {
+          queue.push({ cmd: "click", x: Math.max(0, Math.min(1, x)), y: Math.max(0, Math.min(1, y)) });
+        }
+      } else if (cmd === "type") {
+        const text = String(msg.text ?? "").slice(0, 200);
+        queue.push({ cmd: "type", text, submit: Boolean(msg.submit) });
+      } else if (cmd === "goto") {
+        const url = String(msg.url ?? "");
+        if (isLocalUrl(url)) queue.push({ cmd: "goto", url });
+        else send({ log: "Scope Guard: navigation refusée hors localhost" });
+      } else if (cmd === "scroll") {
+        const dy = Number(msg.dy ?? 360);
+        if (Number.isFinite(dy)) queue.push({ cmd: "scroll", dy: Math.max(-2000, Math.min(2000, dy)) });
+      } else if (cmd === "viewport") {
+        const preset = msg.preset === "desktop" ? "desktop" : "mobile";
+        queue.push({ cmd: "viewport", preset });
+      } else if (cmd === "bot_explore") {
+        queue.push({ cmd: "bot_explore" });
+      } else if (cmd === "aria") {
+        queue.push({ cmd: "aria" });
+      } else if (cmd === "record_start") {
+        queue.push({ cmd: "record_start" });
+      } else if (cmd === "record_stop") {
+        queue.push({ cmd: "record_stop" });
+      }
+      return;
+    } catch {
+      return;
+    }
+  }
   switch (line) {
     case "stop":
       stopped = true;
@@ -46,30 +161,429 @@ inputs.on("line", (line) => {
       extraDays++;
       break;
     default:
-      if (/^actor [0-4]$/.test(line))
+      if (/^actor [0-4]$/.test(line)) {
         selected = Math.min(count - 1, Number(line.slice(-1)));
+      }
   }
 });
-const browser = await chromium.launch();
-const folder = await mkdtemp(join(tmpdir(), "redstage-"));
-const pages: Page[] = [];
-const labels = [
-  "Inscription",
-  "Confirmation",
-  "Jour du match",
-  "Saisie du score",
-  "Validation",
-  "Clôture",
-];
-const traceFile = join(folder, "stage.zip");
-try {
+
+function buildPlaywrightScript(steps: RecordedStep[]): string {
+  const lines = [
+    `import { test, expect } from "@playwright/test";`,
+    ``,
+    `test("RedStage recorded flow", async ({ page }) => {`,
+  ];
+  for (const s of steps) {
+    lines.push(`  // Step ${s.index} (actor ${s.actor}) — ${s.action}`);
+    lines.push(`  ${s.code}`);
+  }
+  lines.push(`});`, ``);
+  return lines.join("\n");
+}
+
+function pushRecorded(actor: number, action: string, target: string, url: string, code: string, value?: string) {
+  if (!recording) return;
+  const step: RecordedStep = {
+    index: recorded.length + 1,
+    actor,
+    action,
+    target,
+    value,
+    url,
+    code,
+    atMs: Date.now(),
+  };
+  recorded.push(step);
+  send({
+    recorded: step,
+    recordedCount: recorded.length,
+    recordedScript: buildPlaywrightScript(recorded),
+  });
+}
+
+function attachTelemetry(page: Page, actorIdx: number) {
+  const reqTimes = new WeakMap<object, number>();
+  page.on("request", (req) => {
+    reqTimes.set(req, Date.now());
+  });
+  page.on("response", async (res) => {
+    const req = res.request();
+    const resType = req.resourceType();
+    if (!["fetch", "xhr", "document"].includes(resType)) return;
+    const url = res.url();
+    let shortPath = url;
+    try {
+      const u = new URL(url);
+      shortPath = u.pathname + (u.search ? u.search.slice(0, 40) : "");
+    } catch {
+      // keep raw
+    }
+    const status = res.status();
+    const start = reqTimes.get(req) ?? Date.now();
+    const ms = Math.max(0, Date.now() - start);
+    let flag = "OK";
+    if (status >= 500) flag = "5XX";
+    else if (status >= 400) flag = "4XX";
+    else if (resType === "document") {
+      const headers = res.headers();
+      if (!headers["content-security-policy"]) flag = "NO-CSP";
+    }
+    try {
+      const ctype = (res.headers()["content-type"] || "").toLowerCase();
+      if (ctype.includes("json")) {
+        const txt = await res.text();
+        if (/"(pinHash|twoFaSecret|passwordHash|refreshTokenHash)"/i.test(txt)) {
+          flag = "SECRET-LEAK";
+        }
+      }
+    } catch {
+      // body unavailable on redirect/stream
+    }
+    send({
+      network: {
+        actor: actorIdx,
+        method: req.method(),
+        path: redactText(shortPath),
+        status,
+        ms,
+        type: resType,
+        flag,
+        atMs: Date.now(),
+      },
+    });
+  });
+  page.on("console", (msg) => {
+    const level = msg.type();
+    if (!["error", "warning"].includes(level)) return;
+    send({
+      console: {
+        actor: actorIdx,
+        level,
+        text: redactText(msg.text()).slice(0, 260),
+        atMs: Date.now(),
+      },
+    });
+  });
+  page.on("pageerror", (err) => {
+    send({
+      console: {
+        actor: actorIdx,
+        level: "pageerror",
+        text: redactText(String(err)).slice(0, 260),
+        atMs: Date.now(),
+      },
+    });
+  });
+}
+
+async function resolveClickHint(page: Page, px: number, py: number): Promise<{ label: string; code: string }> {
+  try {
+    const info = await page.evaluate(
+      ({ x, y }) => {
+        const el = document.elementFromPoint(x, y) as HTMLElement | null;
+        if (!el) return null;
+        const target = el.closest("button,a,input,select,textarea,[role='button']") as HTMLElement | null;
+        const node = target ?? el;
+        const tag = node.tagName.toLowerCase();
+        const text = (node.innerText || node.getAttribute("aria-label") || node.getAttribute("placeholder") || "")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 50);
+        const testId = node.getAttribute("data-testid");
+        const id = node.id;
+        return { tag, text, testId, id };
+      },
+      { x: px, y: py },
+    );
+    if (!info) {
+      return {
+        label: `point(${Math.round(px)}, ${Math.round(py)})`,
+        code: `await page.mouse.click(${Math.round(px)}, ${Math.round(py)});`,
+      };
+    }
+    if (info.testId) {
+      return {
+        label: `[data-testid="${info.testId}"]`,
+        code: `await page.getByTestId(${JSON.stringify(info.testId)}).click();`,
+      };
+    }
+    if (info.tag === "button" && info.text) {
+      return {
+        label: `button "${info.text}"`,
+        code: `await page.getByRole("button", { name: ${JSON.stringify(info.text)} }).click();`,
+      };
+    }
+    if (info.tag === "a" && info.text) {
+      return {
+        label: `link "${info.text}"`,
+        code: `await page.getByRole("link", { name: ${JSON.stringify(info.text)} }).click();`,
+      };
+    }
+    if (info.id) {
+      return {
+        label: `#${info.id}`,
+        code: `await page.locator(${JSON.stringify("#" + info.id)}).click();`,
+      };
+    }
+    return {
+      label: info.text ? `${info.tag} "${info.text}"` : `${info.tag}(${Math.round(px)},${Math.round(py)})`,
+      code: info.text
+        ? `await page.getByText(${JSON.stringify(info.text)}).first().click();`
+        : `await page.mouse.click(${Math.round(px)}, ${Math.round(py)});`,
+    };
+  } catch {
+    return {
+      label: `point(${Math.round(px)}, ${Math.round(py)})`,
+      code: `await page.mouse.click(${Math.round(px)}, ${Math.round(py)});`,
+    };
+  }
+}
+
+async function runLiveMode(browser: Awaited<ReturnType<typeof chromium.launch>>, traceFile: string) {
+  const contexts: BrowserContext[] = [];
+  const pages: Page[] = [];
+  const actorUrls: string[] = [];
+
   for (let i = 0; i < count; i++) {
+    const isAdminSlot = i === 0 && Boolean(adminUrl);
+    const url = isAdminSlot ? adminUrl : targetUrl;
+    actorUrls.push(url);
     const context = await browser.newContext({
-      viewport:
-        i === 0 ? { width: 1440, height: 900 } : { width: 390, height: 844 },
+      viewport: i === 0 ? { width: 1440, height: 900 } : { width: 390, height: 844 },
       serviceWorkers: "block",
     });
-    // This synthetic page is served entirely in memory. No external traffic enters the trace.
+    if (i === 0) {
+      await context.tracing.start({ snapshots: true, screenshots: true });
+    }
+    // Block cloud metadata & file schemes inside browser contexts for defense-in-depth
+    await context.route("**/*", (route) => {
+      const u = route.request().url();
+      if (u.startsWith("file:") || u.includes("169.254.169.254")) {
+        return route.abort();
+      }
+      return route.continue();
+    });
+    const page = await context.newPage();
+    attachTelemetry(page, i);
+    await page.clock.install();
+    if (days > 0) {
+      await page.clock.fastForward(days * 86_400_000);
+    }
+    send({ log: `Acteur ${i} (${isAdminSlot ? "Admin Desktop" : i === 0 ? "Desktop" : "Mobile"}) → ${url}` });
+    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 15_000 });
+    contexts.push(context);
+    pages.push(page);
+  }
+
+  const sessions: CDPSession[] = await Promise.all(
+    pages.map((p) => p.context().newCDPSession(p)),
+  );
+
+  let showing = -1;
+  let lastFrame = 0;
+
+  while (!stopped) {
+    if (extraDays > 0) {
+      await Promise.all(pages.map((p) => p.clock.fastForward(86_400_000)));
+      extraDays--;
+      virtualDaysOffset++;
+      send({
+        log: `Horloge Playwright avancée (+1 jour · total +${virtualDaysOffset}j)`,
+        virtualDays: virtualDaysOffset,
+      });
+    }
+
+    while (queue.length > 0 && !stopped) {
+      const item = queue.shift()!;
+      const page = pages[selected];
+      const vp = page.viewportSize() ?? { width: 1280, height: 800 };
+
+      if (item.cmd === "record_start") {
+        recording = true;
+        recorded.length = 0;
+        const curUrl = page.url();
+        pushRecorded(
+          selected,
+          "goto",
+          curUrl,
+          curUrl,
+          `await page.goto(${JSON.stringify(curUrl)});`,
+        );
+        send({ recording: true, log: `Enregistreur Live démarré sur acteur ${selected}` });
+      } else if (item.cmd === "record_stop") {
+        recording = false;
+        send({
+          recording: false,
+          recordedCount: recorded.length,
+          recordedScript: buildPlaywrightScript(recorded),
+          log: `Enregistreur arrêté (${recorded.length} étapes capturées)`,
+        });
+      } else if (item.cmd === "goto") {
+        try {
+          await page.goto(item.url, { waitUntil: "domcontentloaded", timeout: 15_000 });
+          pushRecorded(
+            selected,
+            "goto",
+            item.url,
+            item.url,
+            `await page.goto(${JSON.stringify(item.url)});`,
+          );
+          send({ log: `Acteur ${selected} → navigation ${item.url}` });
+        } catch (err) {
+          send({ log: `Navigation échouée: ${redactText(String(err)).slice(0, 120)}` });
+        }
+      } else if (item.cmd === "click") {
+        const px = item.x * vp.width;
+        const py = item.y * vp.height;
+        const hint = await resolveClickHint(page, px, py);
+        await page.mouse.click(px, py);
+        pushRecorded(selected, "click", hint.label, page.url(), hint.code);
+        send({ log: `Acteur ${selected} · click(${hint.label})` });
+      } else if (item.cmd === "type") {
+        const isPassword = await page
+          .evaluate(() => {
+            const el = document.activeElement as HTMLInputElement | null;
+            return el?.type === "password";
+          })
+          .catch(() => false);
+        await page.keyboard.type(item.text, { delay: 15 });
+        if (item.submit) await page.keyboard.press("Enter");
+        const safeText = isPassword ? "***REDACTED***" : redactText(item.text);
+        pushRecorded(
+          selected,
+          "type",
+          safeText,
+          page.url(),
+          `await page.keyboard.type(${JSON.stringify(safeText)});${item.submit ? ' await page.keyboard.press("Enter");' : ""}`,
+          safeText,
+        );
+        send({ log: `Acteur ${selected} · saisie "${safeText}"` });
+      } else if (item.cmd === "scroll") {
+        await page.mouse.wheel(0, item.dy);
+        send({ log: `Acteur ${selected} · scroll ${item.dy > 0 ? "+" : ""}${item.dy}px` });
+      } else if (item.cmd === "viewport") {
+        const nextVp =
+          item.preset === "desktop" ? { width: 1440, height: 900 } : { width: 390, height: 844 };
+        await page.setViewportSize(nextVp);
+        send({ log: `Acteur ${selected} · viewport ${nextVp.width}×${nextVp.height}` });
+      } else if (item.cmd === "aria") {
+        try {
+          const snap = await page.locator("body").ariaSnapshot();
+          send({
+            ariaSnapshot: redactText(snap).slice(0, 2000),
+            log: `Snapshot accessibilité capturé (${snap.length} car.)`,
+          });
+        } catch {
+          send({ log: "ariaSnapshot indisponible sur cette page" });
+        }
+      } else if (item.cmd === "bot_explore") {
+        try {
+          const picked = await page.evaluate(() => {
+            const candidates = Array.from(
+              document.querySelectorAll<HTMLElement>("button, a[href], [role='tab']"),
+            ).filter((el) => {
+              const rect = el.getBoundingClientRect();
+              const txt = (el.innerText || "").trim().toLowerCase();
+              if (rect.width < 20 || rect.height < 16 || rect.top < 0 || rect.top > window.innerHeight) {
+                return false;
+              }
+              if (/supprimer|delete|logout|déconn|purge|reset|destroy/i.test(txt)) return false;
+              const href = el.getAttribute("href") || "";
+              if (href.startsWith("http") && !href.includes("127.0.0.1") && !href.includes("localhost")) {
+                return false;
+              }
+              return txt.length > 0 && txt.length <= 45;
+            });
+            if (!candidates.length) return null;
+            const chosen = candidates[Math.floor(Math.random() * candidates.length)];
+            const rect = chosen.getBoundingClientRect();
+            return {
+              text: (chosen.innerText || "").trim().slice(0, 45),
+              tag: chosen.tagName.toLowerCase(),
+              x: rect.left + rect.width / 2,
+              y: rect.top + rect.height / 2,
+            };
+          });
+          if (picked) {
+            await page.mouse.click(picked.x, picked.y);
+            pushRecorded(
+              selected,
+              "bot_click",
+              `${picked.tag} "${picked.text}"`,
+              page.url(),
+              `await page.getByText(${JSON.stringify(picked.text)}).first().click();`,
+            );
+            send({ log: `[BOT-${selected}] Auto-Explore → click(${picked.tag} "${picked.text}")` });
+          } else {
+            send({ log: `[BOT-${selected}] Aucun bouton/lien sûr visible à explorer` });
+          }
+        } catch (err) {
+          send({ log: `[BOT-${selected}] Explore erreur: ${redactText(String(err)).slice(0, 100)}` });
+        }
+      }
+      lastFrame = 0; // force immediate frame refresh after action
+    }
+
+    if (showing !== selected || Date.now() - lastFrame >= 110) {
+      showing = selected;
+      try {
+        const { data } = await sessions[showing].send("Page.captureScreenshot", {
+          format: "jpeg",
+          quality: 68,
+        });
+        const vp = pages[showing].viewportSize() ?? { width: 1280, height: 800 };
+        const curUrl = pages[showing].url();
+        const title = await pages[showing].title().catch(() => "");
+        if (
+          !send({
+            frame: data,
+            actor: showing,
+            url: curUrl,
+            title,
+            width: vp.width,
+            height: vp.height,
+            paused,
+            recording,
+            virtualDays: virtualDaysOffset,
+          })
+        ) {
+          await new Promise((resolve) => process.stdout.once("drain", resolve));
+        }
+      } catch {
+        // page mid-navigation, retry next tick
+      }
+      lastFrame = Date.now();
+    }
+
+    await delay(40);
+  }
+
+  try {
+    await pages[0].context().tracing.stop({ path: traceFile });
+    send({ trace: (await readFile(traceFile)).toString("base64") });
+  } catch {
+    // ignore trace errors on abrupt stop
+  }
+  for (const ctx of contexts) {
+    await ctx.close().catch(() => {});
+  }
+}
+
+async function runSyntheticMode(browser: Awaited<ReturnType<typeof chromium.launch>>, traceFile: string) {
+  const pages: Page[] = [];
+  const labels = [
+    "Inscription",
+    "Confirmation",
+    "Jour du match",
+    "Saisie du score",
+    "Validation",
+    "Clôture",
+  ];
+  for (let i = 0; i < count; i++) {
+    const context = await browser.newContext({
+      viewport: i === 0 ? { width: 1440, height: 900 } : { width: 390, height: 844 },
+      serviceWorkers: "block",
+    });
     await context.route("**/*", (route) =>
       route.fulfill({
         contentType: "text/html; charset=utf-8",
@@ -79,35 +593,26 @@ try {
  <script>localStorage.actor='${i}';const phases=${JSON.stringify(labels)};let index=0;const render=()=>{document.querySelector('h1').textContent=phases[index]||'Terminé';document.querySelector('#date').textContent=new Date().toLocaleDateString('fr-FR')};document.querySelector('button').onclick=()=>{index++;render()};render()</script>`,
       }),
     );
-    if (i === 0)
-      await context.tracing.start({ snapshots: true, screenshots: true });
+    if (i === 0) await context.tracing.start({ snapshots: true, screenshots: true });
     const page = await context.newPage();
     await page.clock.install();
     await page.goto("http://127.0.0.1:44100/stage");
     pages.push(page);
   }
-  for (const [index, page] of pages.entries()) {
-    if ((await page.evaluate(() => localStorage.actor)) !== String(index))
-      throw Error("Isolation");
-  }
-  const sessions = await Promise.all(
-    pages.map((page) => page.context().newCDPSession(page)),
-  );
+  const sessions = await Promise.all(pages.map((page) => page.context().newCDPSession(page)));
   let phase = 0;
   let next = Date.now() + 1600;
   let showing = -1;
   let lastFrame = 0;
   while (!stopped && phase < labels.length) {
     if (extraDays > 0) {
-      await Promise.all(pages.map((p) => p.clock.fastForward(86400000)));
+      await Promise.all(pages.map((p) => p.clock.fastForward(86_400_000)));
       extraDays--;
       await Promise.all(
         pages.map((p) =>
-          p.evaluate(
-            () =>
-              (document.querySelector("#date")!.textContent =
-                new Date().toLocaleDateString("fr-FR")),
-          ),
+          p.evaluate(() => {
+            document.querySelector("#date")!.textContent = new Date().toLocaleDateString("fr-FR");
+          }),
         ),
       );
       send({ log: "Horloge navigateur +1 jour" });
@@ -118,36 +623,24 @@ try {
         format: "jpeg",
         quality: 65,
       });
-      if (!send({ frame: data, actor: showing, phase, paused }))
+      if (!send({ frame: data, actor: showing, phase, paused })) {
         await new Promise((resolve) => process.stdout.once("drain", resolve));
+      }
       lastFrame = Date.now();
     }
     if (single || (!paused && Date.now() >= next)) {
-      if (phase === 1 && days)
-        await Promise.all(
-          pages.map((p) => p.clock.fastForward(days * 86400000)),
-        );
+      if (phase === 1 && days) {
+        await Promise.all(pages.map((p) => p.clock.fastForward(days * 86_400_000)));
+      }
       await Promise.all(
         pages.map(async (page) => {
           const button = page.getByRole("button", { name: "Valider" });
-          if (!(await button.count())) {
-            const snapshot = await page.locator("body").ariaSnapshot();
-            if (!snapshot.includes('button "Confirmer"'))
-              throw Error("Action absente");
-            await page
-              .getByRole("button", { name: "Confirmer", exact: true })
-              .click({ timeout: 2000 });
-          } else await button.click({ timeout: 2000 });
+          await button.click({ timeout: 2000 });
           const expected = labels[phase + 1] ?? "Terminé";
-          await page
-            .getByRole("heading", { name: expected, exact: true })
-            .waitFor({ timeout: 2000 });
+          await page.getByRole("heading", { name: expected, exact: true }).waitFor({ timeout: 2000 });
         }),
       );
-      send({
-        log: labels[phase] + " · " + count + " navigateurs",
-        phase: ++phase,
-      });
+      send({ log: labels[phase] + " · " + count + " navigateurs", phase: ++phase });
       single = false;
       next = Date.now() + 1600;
     }
@@ -161,6 +654,17 @@ try {
     send({ frame: last.data, actor: selected, phase, paused: false });
     await pages[0].context().tracing.stop({ path: traceFile });
     send({ trace: (await readFile(traceFile)).toString("base64") });
+  }
+}
+
+const browser = await chromium.launch();
+const folder = await mkdtemp(join(tmpdir(), "redstage-"));
+const traceFile = join(folder, "stage.zip");
+try {
+  if (mode === "live") {
+    await runLiveMode(browser, traceFile);
+  } else {
+    await runSyntheticMode(browser, traceFile);
   }
   send({ done: true, stopped });
 } finally {

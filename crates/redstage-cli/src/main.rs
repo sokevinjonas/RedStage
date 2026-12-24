@@ -13,14 +13,51 @@ async fn main() -> Result<()> {
         let mut threshold = "high".to_string();
         let mut format = "json".to_string();
         let mut input = "fixtures/local/observations.json".to_string();
+        let mut live = false;
+        let mut name = "Cible locale".to_string();
+        let mut web_url: Option<String> = None;
+        let mut admin_url: Option<String> = None;
+        let mut graphql_url: Option<String> = None;
+        let mut public_api_url: Option<String> = None;
+        let mut protected_url: Option<String> = None;
+        let mut only_suite: Option<String> = None;
         while let Some(flag) = args.next() {
             match flag.as_str() {
                 "--ci" => continue,
+                "--live" => live = true,
+                "--name" => name = args.next().unwrap_or_else(|| "Cible locale".into()),
+                "--web" => web_url = args.next(),
+                "--admin" => admin_url = args.next(),
+                "--graphql" => graphql_url = args.next(),
+                "--public-api" => public_api_url = args.next(),
+                "--protected" => protected_url = args.next(),
+                "--suite" => only_suite = args.next(),
                 "--fail-on" => threshold = args.next().unwrap_or_default(),
                 "--format" => format = args.next().unwrap_or_default(),
                 "--input" => input = args.next().unwrap_or_default(),
-                _ => anyhow::bail!("Option inconnue"),
+                _ => anyhow::bail!("Option inconnue: {flag}"),
             }
+        }
+        if live {
+            let target = redstage_pentest::LivePentestTarget {
+                name,
+                web_url,
+                admin_url,
+                graphql_url,
+                public_api_url,
+                protected_url,
+                protected_graphql_query: None,
+                idor_url: None,
+                persona_a_token: None,
+                persona_b_token: None,
+                threshold,
+                only_suite,
+                max_rps: 20,
+            };
+            let report = redstage_pentest::run_live_audit(&target, None).await?;
+            println!("{}", redstage_pentest::render_live(&report, &format)?);
+            ensure!(!report.blocked, "Seuil CI atteint");
+            return Ok(());
         }
         let report = redstage_pentest::audit(&std::fs::read_to_string(input)?, &threshold)?;
         println!("{}", redstage_pentest::render(&report, &format)?);

@@ -23,6 +23,7 @@ struct App {
     project: Project,
     events: broadcast::Sender<String>,
     task: Arc<Mutex<Option<Active>>>,
+    last_pentest: Arc<Mutex<Option<redstage_pentest::LiveAuditReport>>>,
 }
 
 #[derive(Deserialize, Serialize, ToSchema)]
@@ -594,6 +595,7 @@ async fn local(req: Request, next: Next) -> Response {
         docker,
         docker_logs,
         docker_action,
+        studio::timewarp,
         list_workspaces,
         upsert_workspace,
         run,
@@ -604,9 +606,17 @@ async fn local(req: Request, next: Next) -> Response {
         report,
         studio::plan,
         studio::audit,
+        studio::pentest_run,
+        studio::pentest_export,
         studio::stage
     ),
-    components(schemas(Pipeline, DockerActionRequest, WorkspaceUpsertRequest, studio::Mission))
+    components(schemas(
+        Pipeline,
+        DockerActionRequest,
+        WorkspaceUpsertRequest,
+        studio::TimeWarpRequest,
+        studio::Mission
+    ))
 )]
 struct Api;
 
@@ -618,6 +628,7 @@ pub async fn serve(config: Project) -> anyhow::Result<()> {
         project: config,
         events: broadcast::channel(512).0,
         task: Default::default(),
+        last_pentest: Default::default(),
     };
     let sender = app.events.clone();
     tokio::spawn(async move {
@@ -634,11 +645,14 @@ pub async fn serve(config: Project) -> anyhow::Result<()> {
     let router = Router::new()
         .route("/api/plan", post(studio::plan))
         .route("/api/audit/{format}", get(studio::audit))
+        .route("/api/pentest/run", post(studio::pentest_run))
+        .route("/api/pentest/export/{format}", get(studio::pentest_export))
         .route("/ws/stage", get(studio::stage))
         .route("/api/project", get(project))
         .route("/api/docker", get(docker))
         .route("/api/docker/logs/{container}", get(docker_logs))
         .route("/api/docker/action", post(docker_action))
+        .route("/api/docker/timewarp", post(studio::timewarp))
         .route(
             "/api/workspaces",
             get(list_workspaces).post(upsert_workspace),

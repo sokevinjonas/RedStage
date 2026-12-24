@@ -448,6 +448,139 @@ pub async fn stack_action(
     }
 }
 
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct TimeWarpUpdate {
+    pub table: String,
+    pub column: String,
+    pub rows: i64,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct TimeWarpResult {
+    pub project: String,
+    pub db_container: String,
+    pub days_shifted: i32,
+    pub has_snapshot: bool,
+    pub total_rows: i64,
+    pub updates: Vec<TimeWarpUpdate>,
+}
+
+/// Shift scheduling timestamps backward by `days` in a local Docker Postgres DB so future events arrive sooner.
+pub async fn timewarp_postgres(
+    project: &str,
+    days: i32,
+    db_container_override: Option<&str>,
+) -> Result<TimeWarpResult> {
+    ensure!(
+        (-30..=30).contains(&days) && days != 0,
+        "Décalage Time-Warp invalide (-30 à +30 jours, non nul)"
+    );
+    let stacks = discover_stacks().await?;
+    let stack = stacks
+        .into_iter()
+        .find(|s| s.project == project)
+        .context("Stack Docker introuvable")?;
+    let db_container = db_container_override
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(stack.db_container)
+        .context("Aucun conteneur PostgreSQL détecté dans cette stack")?;
+    let (pg_user, pg_db) = resolve_postgres_env(&db_container).await?;
+
+    let sql = format!(
+        r#"
+DO $$
+DECLARE
+  r RECORD;
+  n BIGINT;
+BEGIN
+  CREATE TEMP TABLE IF NOT EXISTS _rs_tw(tbl text, col text, cnt bigint);
+  TRUNCATE _rs_tw;
+  FOR r IN
+    SELECT table_name, column_name
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND data_type IN ('timestamp without time zone', 'timestamp with time zone')
+      AND table_name NOT IN ('migrations', 'admin_audit_logs', 'user_sessions', 'otp_codes')
+      AND lower(column_name) IN (
+        'registration_start_at','registration_end_at','start_at','end_at',
+        'starts_at','ends_at','scheduled_at','deadline_at','expires_at',
+        'registrationstartat','registrationendat','startat','endat'
+      )
+  LOOP
+    EXECUTE format(
+      'UPDATE %I SET %I = %I - make_interval(days => %s) WHERE %I IS NOT NULL',
+      r.table_name, r.column_name, r.column_name, {days}, r.column_name
+    );
+    GET DIAGNOSTICS n = ROW_COUNT;
+    IF n > 0 THEN
+      INSERT INTO _rs_tw VALUES (r.table_name, r.column_name, n);
+    END IF;
+  END LOOP;
+END $$;
+SELECT tbl || '|' || col || '|' || cnt FROM _rs_tw ORDER BY tbl, col;
+"#
+    );
+
+    let mut child = Command::new("docker")
+        .args([
+            "--host",
+            "unix:///var/run/docker.sock",
+            "exec",
+            "-i",
+            &db_container,
+            "psql",
+            "-U",
+            &pg_user,
+            "-d",
+            &pg_db,
+            "-t",
+            "-A",
+            "-v",
+            "ON_ERROR_STOP=1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(sql.as_bytes()).await?;
+        drop(stdin);
+    }
+    let output = timeout(Duration::from_secs(30), child.wait_with_output()).await??;
+    ensure!(
+        output.status.success(),
+        "Échec Time-Warp Postgres: {}",
+        redstage_core::redact_inline(&String::from_utf8_lossy(&output.stderr))
+    );
+    let mut updates = Vec::new();
+    let mut total_rows = 0i64;
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let parts: Vec<&str> = line.trim().split('|').collect();
+        if parts.len() == 3
+            && let Ok(cnt) = parts[2].parse::<i64>()
+        {
+            total_rows += cnt;
+            updates.push(TimeWarpUpdate {
+                table: parts[0].to_string(),
+                column: parts[1].to_string(),
+                rows: cnt,
+            });
+        }
+    }
+    Ok(TimeWarpResult {
+        project: project.to_string(),
+        db_container,
+        days_shifted: days,
+        has_snapshot: stack.has_snapshot,
+        total_rows,
+        updates,
+    })
+}
+
 /// Only the disposable Compose fixture can be modified via `redstage fixture`.
 pub async fn fixture_action(project: &redstage_core::Project, action: &str) -> Result<()> {
     ensure!(

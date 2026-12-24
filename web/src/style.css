@@ -686,3 +686,140 @@ header .headActions {
   font-size: 11.5px;
   margin-top: 8px;
 }
+.pentestForm {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.targetGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.targetGrid label {
+  margin-top: 0;
+  font-size: 12px;
+  color: #4b5563;
+}
+.targetGrid input {
+  width: 100%;
+  margin-top: 4px;
+  padding: 7px 9px;
+  font: 12px monospace;
+}
+.scopePill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.exportLink {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 10px;
+  border: 1px solid #e2e6ed;
+  border-radius: 7px;
+  background: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+}
+.warnBadge {
+  background: #fffbeb;
+  color: #b45309;
+  border-color: #fde68a;
+}
+.selectedRow td {
+  background: #fdf2f4;
+}
+.pocPanel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.pocPanel section {
+  margin-top: 0;
+}
+.pocHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.fixBox {
+  background: #f0fdfa;
+  border-color: #99f6e4;
+}
+@media (max-width: 960px) {
+  .targetGrid {
+    grid-template-columns: 1fr;
+  }
+}
+.liveStageGrid {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: 1.35fr 0.95fr;
+}
+.clickableStage {
+  cursor: crosshair;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #ffffff;
+}
+.stageUrlBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: #ffffff;
+  border: 1px solid #e2e6ed;
+  border-radius: 7px;
+  padding: 6px 10px;
+}
+.stageUrlBar code {
+  margin: 0;
+  font-size: 12px;
+}
+.liveControls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.liveControls input {
+  padding: 6px 9px;
+  font-size: 12px;
+}
+.telemetryPanel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.telemetryList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 360px;
+  overflow: auto;
+}
+.netRow {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 8px;
+  border: 1px solid #e2e6ed;
+  border-radius: 7px;
+  background: #f8f9fb;
+  font-size: 12px;
+}
+.netPath {
+  margin: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (max-width: 1120px) {
+  .liveStageGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
