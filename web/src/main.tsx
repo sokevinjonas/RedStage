@@ -1,8 +1,10 @@
+import { Results } from "./Results";
 import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   Boxes,
   CircleStop,
+  ChevronDown,
   CodeXml,
   FileText,
   LockKeyhole,
@@ -41,10 +43,12 @@ function Studio() {
   const [project, setProject] = useState<Project>();
   const [logs, setLogs] = useState<string[]>([]);
   const [connected, setConnected] = useState(false);
+  const [revision, refreshRuns] = useState(0);
   const [running, setRunning] = useState(false);
   const [actors, setActors] = useState(20);
   const [node, setNode] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [terminalOpen, setTerminalOpen] = useState(true);
   const output = useRef<HTMLPreElement>(null);
   function log(message: string) {
     const line = "[" + new Date().toLocaleTimeString("fr-FR") + "]  " + message;
@@ -89,7 +93,12 @@ function Studio() {
       log("Terminal connecté · surveillance Docker active");
     };
     ws.onmessage = (event) => {
-      if (event.data.startsWith("run.")) setRunning(false);
+      if (event.data.startsWith("run.")) {
+        const active = event.data.startsWith("run.started");
+        setRunning(active);
+        setTerminalOpen(active);
+        refreshRuns((n) => n + 1);
+      }
       log(event.data);
     };
     ws.onclose = () => {
@@ -117,7 +126,7 @@ function Studio() {
         return;
       }
       if (!response.ok) throw Error();
-      setRunning(!running);
+      refreshRuns((n) => n + 1);
     } catch {
       log("Commande refusée · vérifier le nombre de sessions et la connexion");
     }
@@ -205,7 +214,18 @@ function Studio() {
         <div className={pipeline ? "layout edit" : "layout"}>
           {pipeline ? (
             <article className="side">
-              <h2>Pipeline d’exécution</h2>
+              <h2>Pipeline d’exécution</h2>{" "}
+              <label>
+                Sessions isolées{" "}
+                <input
+                  type="number"
+                  min="1"
+                  max="500"
+                  value={actors}
+                  disabled={running}
+                  onChange={(e) => setActors(Number(e.target.value))}
+                />
+              </label>
               <label>
                 <input
                   type="checkbox"
@@ -256,27 +276,7 @@ function Studio() {
             </div>
           )}
           {pipeline ? (
-            <article>
-              <h2>Scénario de test · redstage-local</h2>
-              <p>
-                Chaque acteur conserve son cookie et vérifie son identité sur
-                les deux protocoles.
-              </p>
-              <label>
-                Sessions isolées{" "}
-                <input
-                  type="number"
-                  min="1"
-                  max="500"
-                  value={actors}
-                  disabled={running}
-                  onChange={(e) => setActors(Number(e.target.value))}
-                />
-              </label>
-              <section>
-                API locale <code>http://127.0.0.1:44100</code>
-              </section>
-            </article>
+            <Results revision={revision} onRunning={setRunning} />
           ) : (
             <article>
               <h2>
@@ -328,11 +328,18 @@ function Studio() {
               )}
             </article>
           )}
-          <article className="terminal">
+          <article className={"terminal" + (terminalOpen ? "" : " is-collapsed")}>
             <h2>
               <Terminal />
               {pipeline ? "Commandes & réponses" : "Veille Docker"}{" "}
               <small>{connected ? "En direct" : "Hors ligne"}</small>
+              <button
+                aria-label={terminalOpen ? "Replier le terminal" : "Ouvrir le terminal"}
+                aria-expanded={terminalOpen}
+                onClick={() => setTerminalOpen((open) => !open)}
+              >
+                <ChevronDown />
+              </button>
               <button
                 aria-label="Effacer le terminal"
                 onClick={() => setLogs([])}

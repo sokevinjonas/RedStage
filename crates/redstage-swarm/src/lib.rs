@@ -27,7 +27,26 @@ pub struct Summary {
     pub p99_us: u128,
 }
 
+// Only fixed protocol labels and numeric metadata can leave the actor.
+#[derive(Serialize, Clone)]
+pub struct Operation {
+    pub step: &'static str,
+    pub actor: usize,
+    pub us: u128,
+    pub ok: bool,
+    pub status: Option<u16>,
+}
+
+#[derive(Default, Clone)]
+pub struct Trace(std::sync::Arc<Mutex<Vec<Operation>>>);
+impl Trace {
+    pub async fn snapshot(&self) -> Vec<Operation> {
+        self.0.lock().await.clone()
+    }
+}
+
 struct Session {
+    actor: usize,
     id: String,
     cookie: String,
 }
@@ -35,27 +54,45 @@ struct Engine {
     client: Client,
     clock: Mutex<Interval>,
     slots: Semaphore,
-    latencies: Mutex<Vec<u128>>,
+    trace: Trace,
 }
 impl Engine {
-    async fn measure<T>(&self, request: impl Future<Output = Result<T>>) -> Result<T> {
+    async fn measure<T>(
+        &self,
+        step: &'static str,
+        actor: usize,
+        request: impl Future<Output = Result<(T, u16)>>,
+    ) -> Result<T> {
         let _permit = self.slots.acquire().await?;
         self.clock.lock().await.tick().await;
         let start = Instant::now();
         let result = timeout(Duration::from_secs(5), request).await;
-        self.latencies
-            .lock()
-            .await
-            .push(start.elapsed().as_micros());
-        result?
+        let status = match &result {
+            Ok(Ok((_, status))) => Some(*status),
+            Ok(Err(error)) => error
+                .downcast_ref::<reqwest::Error>()
+                .and_then(|e| e.status())
+                .map(|s| s.as_u16()),
+            Err(_) => None,
+        };
+        let op = Operation {
+            step,
+            actor,
+            us: start.elapsed().as_micros(),
+            ok: matches!(result, Ok(Ok(_))),
+            status,
+        };
+        self.trace.0.lock().await.push(op);
+        Ok(result??.0)
     }
-    async fn login(&self) -> Result<Session> {
+    async fn login(&self, actor: usize) -> Result<(Session, u16)> {
         let response = self
             .client
             .post(format!("{API}/session"))
             .send()
             .await?
             .error_for_status()?;
+        let status = response.status().as_u16();
         let cookie = response
             .headers()
             .get("set-cookie")
@@ -67,42 +104,50 @@ impl Engine {
             .to_string();
         let body: Value = response.json().await?;
         let id = body["id"].as_str().context("identité absente")?.to_string();
-        Ok(Session { id, cookie })
+        Ok((Session { actor, id, cookie }, status))
     }
     async fn verify(&self, session: Session) -> Result<()> {
-        self.measure(async {
-            let body: Value = self
+        self.measure("GraphQL", session.actor, async {
+            let response = self
                 .client
                 .post(format!("{API}/graphql"))
                 .header("Cookie", &session.cookie)
                 .json(&json!({"query":"{ me { id } }"}))
                 .send()
                 .await?
-                .error_for_status()?
-                .json()
-                .await?;
+                .error_for_status()?;
+            let status = response.status().as_u16();
+            let body: Value = response.json().await?;
             ensure!(
                 body["data"]["me"]["id"] == session.id,
                 "Identité GraphQL incorrecte"
             );
-            Ok(())
+            Ok(((), status))
         })
         .await?;
-        self.measure(async {
+        self.measure("WS", session.actor, async {
             let mut request = WS.into_client_request()?;
             request
                 .headers_mut()
                 .insert("Cookie", session.cookie.parse()?);
-            let (mut socket, _) = connect_async(request).await?;
+            let (mut socket, response) = connect_async(request).await?;
             let message = socket.next().await.context("WS fermé")??;
             ensure!(message.to_text()? == session.id, "Identité WS incorrecte");
-            Ok(())
+            Ok(((), response.status().as_u16()))
         })
         .await
     }
 }
 
 pub async fn run(project: &Project, actors: usize, events: Sender<String>) -> Result<Summary> {
+    run_traced(project, actors, events, Trace::default()).await
+}
+pub async fn run_traced(
+    project: &Project,
+    actors: usize,
+    events: Sender<String>,
+    trace: Trace,
+) -> Result<Summary> {
     ensure!((1..=500).contains(&actors), "1 à 500 sessions");
     for (key, url) in [("api", API), ("ws", WS)] {
         project.scope.check(url)?;
@@ -124,7 +169,7 @@ pub async fn run(project: &Project, actors: usize, events: Sender<String>) -> Re
             .build()?,
         clock: Mutex::new(clock),
         slots: Semaphore::new(32),
-        latencies: Mutex::new(vec![]),
+        trace,
     };
     let health: Value = engine
         .client
@@ -140,7 +185,7 @@ pub async fn run(project: &Project, actors: usize, events: Sender<String>) -> Re
     let start = Instant::now();
     let _ = events.send(format!("REST · ouverture de {actors} sessions"));
     let sessions: Vec<_> = stream::iter(0..actors)
-        .map(|_| engine.measure(engine.login()))
+        .map(|i| engine.measure("REST", i + 1, engine.login(i + 1)))
         .buffer_unordered(actors)
         .filter_map(|r| async { r.ok() })
         .collect()
@@ -157,7 +202,7 @@ pub async fn run(project: &Project, actors: usize, events: Sender<String>) -> Re
         .collect()
         .await;
     let errors = actors - results.iter().filter(|r| r.is_ok()).count();
-    let mut times = engine.latencies.into_inner();
+    let mut times: Vec<_> = engine.trace.0.lock().await.iter().map(|op| op.us).collect();
     times.sort_unstable();
     let percentile = |p: usize| times[(times.len() * p).div_ceil(100) - 1];
     Ok(Summary {

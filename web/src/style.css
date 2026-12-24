@@ -226,10 +226,22 @@ th {
   min-height: 310px;
   overflow: hidden;
 }
+.terminal.is-collapsed {
+  min-height: 0;
+}
 .terminal h2 {
   padding: 8px 16px;
   font-size: 14px;
   background: #1d222b;
+}
+.terminal h2 button {
+  padding: 5px;
+}
+.terminal.is-collapsed h2 button:first-of-type svg {
+  transform: rotate(-90deg);
+}
+.terminal.is-collapsed pre {
+  display: none;
 }
 pre {
   padding: 0 16px;
@@ -280,4 +292,93 @@ pre {
   header button {
     margin: 0;
   }
+}
+.results select {
+  background: #f4f5f7;
+  color: #14171d;
+  padding: 9px;
+  margin-top: 6px;
+  border: 1px solid #e2e6ed;
+}
+.balance,
+.checks,
+.latency {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 12px;
+  flex-wrap: wrap;
+}
+.balance button {
+  margin-inline-start: auto;
+  padding: 7px 10px;
+}
+.results progress {
+  width: 100%;
+  accent-color: #0f766e;
+  height: 12px;
+  margin-top: 8px;
+}
+.checks section {
+  flex: 1;
+  min-width: 108px;
+  margin: 0;
+  font-size: 12px;
+  padding: 8px;
+}
+.checks strong {
+  display: block;
+}
+.failed {
+  color: #c81e3a;
+}
+.success {
+  color: #0f766e;
+}
+.metrics {
+  font-size: 14px;
+  color: #14171d;
+}
+.results h3 {
+  font-size: 13px;
+}
+.latency {
+  display: grid;
+  grid-template-columns: 34px 1fr 100px;
+  font-size: 12px;
+  margin: 8px 0;
+}
+.latency > div {
+  background: #eef1f6;
+}
+.latency > div > div {
+  height: 9px;
+  background: #1d4ed8;
+}
+.latency strong {
+  text-align: right;
+}
+.results details {
+  margin-top: 18px;
+}
+.results summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: #1d4ed8;
+  font-size: 13px;
+}
+.results .scroll {
+  max-height: 290px;
+  margin-top: 8px;
+}
+.results th {
+  position: sticky;
+  top: 0;
+  background: #f4f5f7;
+}
+.edit .terminal {
+  min-height: 185px;
+}
+.edit .terminal.is-collapsed {
+  min-height: 0;
 }
