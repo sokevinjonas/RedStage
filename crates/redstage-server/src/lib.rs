@@ -1,3 +1,4 @@
+mod studio;
 use axum::{
     Json, Router,
     extract::{Path, Query, Request, State, WebSocketUpgrade, ws::Message},
@@ -17,6 +18,7 @@ use utoipa_swagger_ui::SwaggerUi;
 
 #[derive(Clone)]
 struct App {
+    stage: Arc<Mutex<()>>,
     project: Project,
     events: broadcast::Sender<String>,
     task: Arc<Mutex<Option<Active>>>,
@@ -243,14 +245,26 @@ async fn local(req: Request, next: Next) -> Response {
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(project, docker, run, cancel, events, history, report),
-    components(schemas(Pipeline))
+    paths(
+        project,
+        docker,
+        run,
+        cancel,
+        events,
+        history,
+        report,
+        studio::plan,
+        studio::audit,
+        studio::stage
+    ),
+    components(schemas(Pipeline, studio::Mission))
 )]
 struct Api;
 pub async fn serve(config: Project) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:4100").await?;
     redstage_store::recover_runs().await?;
     let app = App {
+        stage: Default::default(),
         project: config,
         events: broadcast::channel(256).0,
         task: Default::default(),
@@ -266,6 +280,9 @@ pub async fn serve(config: Project) -> anyhow::Result<()> {
         });
     }
     let router = Router::new()
+        .route("/api/plan", post(studio::plan))
+        .route("/api/audit/{format}", get(studio::audit))
+        .route("/ws/stage", get(studio::stage))
         .route("/api/project", get(project))
         .route("/api/docker", get(docker))
         .route("/api/runs", get(history))

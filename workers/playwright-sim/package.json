@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "type": "module",
+  "dependencies": { "playwright": "1.63.0" },
+  "devDependencies": { "typescript": "^5.9.3", "@types/node": "^22" },
+  "scripts": { "check": "tsc --noEmit --strict --module nodenext --target es2022 stage.ts", "build":"npm run check" }
+}

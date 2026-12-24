@@ -10,6 +10,7 @@ name = "redstage"
 path = "src/main.rs"
 
 [dependencies]
+redstage-pentest = {path="../redstage-pentest"}
 redstage-docker = {path="../redstage-docker"}
 anyhow.workspace = true
 tokio.workspace = true

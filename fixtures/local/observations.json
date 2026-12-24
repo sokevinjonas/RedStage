@@ -1,0 +1,9 @@
+{
+  "expected_owner": "alice",
+  "observed_owner": "alice",
+  "anonymous_status": 401,
+  "graphql_fields": ["id"],
+  "session_flags": ["HttpOnly", "SameSite=Strict"],
+  "content_type": "application/json",
+  "public_message": "Service disponible"
+}

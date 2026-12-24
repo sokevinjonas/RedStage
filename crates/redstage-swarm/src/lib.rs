@@ -30,6 +30,7 @@ pub struct Summary {
 // Only fixed protocol labels and numeric metadata can leave the actor.
 #[derive(Serialize, Clone)]
 pub struct Operation {
+    pub at_ms: u128,
     pub step: &'static str,
     pub actor: usize,
     pub us: u128,
@@ -51,6 +52,7 @@ struct Session {
     cookie: String,
 }
 struct Engine {
+    events: Sender<String>,
     client: Client,
     clock: Mutex<Interval>,
     slots: Semaphore,
@@ -76,12 +78,23 @@ impl Engine {
             Err(_) => None,
         };
         let op = Operation {
+            at_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis(),
             step,
             actor,
             us: start.elapsed().as_micros(),
             ok: matches!(result, Ok(Ok(_))),
             status,
         };
+        let _ = self.events.send(format!(
+            "{step} · acteur {actor} · {} · {} µs · {}",
+            status
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "sans statut".into()),
+            op.us,
+            if op.ok { "OK" } else { "échec" }
+        ));
         self.trace.0.lock().await.push(op);
         Ok(result??.0)
     }
@@ -161,6 +174,7 @@ pub async fn run_traced(
     ));
     clock.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let engine = Engine {
+        events: events.clone(),
         client: Client::builder()
             .no_proxy()
             .redirect(Policy::none())

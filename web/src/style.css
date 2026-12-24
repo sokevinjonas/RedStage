@@ -1,3 +1,31 @@
+.fileList {
+  margin-top: 16px;
+  max-height: 245px;
+  overflow: auto;
+}
+.fileList summary {
+  cursor: pointer;
+  color: #1d4ed8;
+  font-weight: 600;
+}
+.logTools {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 16px 0;
+  flex-wrap: wrap;
+}
+.logTools label {
+  margin: 0;
+  font-size: 12px;
+}
+.logTools input[type="text"],
+.logTools input:not([type]) {
+  background: #222731;
+  border-color: #454e60;
+  padding: 6px;
+  max-width: 100%;
+}
 * {
   box-sizing: border-box;
 }
@@ -381,4 +409,106 @@ pre {
 }
 .edit .terminal.is-collapsed {
   min-height: 0;
+}
+.terminal.is-collapsed {
+  align-self: start;
+  width: 100%;
+}
+.workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  padding: 20px;
+}
+.toolbar {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.toolbar input {
+  flex: 1;
+  min-width: 160px;
+}
+.toolbar select {
+  width: auto;
+  padding: 10px 14px;
+  color: white;
+}
+.mission .toolbar + .toolbar {
+  margin-top: 14px;
+}
+.mission .toolbar + .toolbar button {
+  font-size: 12px;
+  color: #435069;
+}
+.stageGrid,
+.matrix,
+.auditGrid {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: 1fr 1.7fr 1fr;
+}
+.stageGrid section {
+  overflow-wrap: anywhere;
+}
+.matrix {
+  grid-template-columns: repeat(3, 1fr);
+}
+.matrix button {
+  padding: 18px;
+  text-align: left;
+}
+.auditGrid {
+  grid-template-columns: 1.3fr 1fr;
+}
+.workspace button[aria-pressed="true"] {
+  border-color: #c81e3a;
+  background: #fff2f4;
+  color: #a71230;
+}
+.screen {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  background: #e9eef4;
+}
+.screen img {
+  width: 100%;
+  height: 345px;
+  object-fit: contain;
+}
+.screen p {
+  margin: auto;
+  text-align: center;
+  padding: 32px 0;
+}
+.workspace .terminal {
+  min-height: 0;
+}
+.workspace .terminal pre {
+  max-height: 240px;
+}
+@media (max-width: 1120px) {
+  .stageGrid,
+  .auditGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .matrix {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 620px) {
+  .matrix {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .workspace {
+    padding: 10px;
+  }
+  .toolbar input {
+    width: 100%;
+  }
+  .screen img {
+    height: 260px;
+  }
 }

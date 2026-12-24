@@ -64,7 +64,7 @@ impl Scope {
 pub fn redact(record: &str) -> String {
     static SENSITIVE: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
         Regex::new(
-            r"(?i)authorization|bearer|cookie|pass(word|wd)?|mot de passe|secret|otp|token|api[_ -]?key|jwt|[a-z0-9_-]{6,}\.[a-z0-9_-]{6,}\.[a-z0-9_-]+|://[^/ ]+@",
+            r"(?i)authorization|bearer|cookie|pass(word|wd)?|mot de passe|secret|otp|token|\bpin(hash)?\b|api[_ -]?key|jwt|[a-z0-9_-]{6,}\.[a-z0-9_-]{6,}\.[a-z0-9_-]+|://[^/ ]+@",
         )
     });
     match &*SENSITIVE {

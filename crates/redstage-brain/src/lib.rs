@@ -6,6 +6,7 @@ use std::{fs, path::Path};
 
 #[derive(Default, Serialize)]
 pub struct ProjectBrain {
+    pub files: Vec<String>,
     pub markdown: usize,
     pub compose: usize,
     pub graphql: usize,
@@ -36,12 +37,16 @@ pub fn scan(root: &Path) -> Result<ProjectBrain> {
             if !kind.is_file() || entry.metadata()?.len() > 8_000_000 {
                 continue;
             }
+            let relative = path.strip_prefix(root)?.to_string_lossy();
+            let safe_name = redstage_core::redact(&relative);
             if name.ends_with(".md") {
+                brain.files.push(safe_name);
                 brain.markdown += 1;
             } else if name.ends_with(".gql") || name.ends_with(".graphql") {
                 let source = fs::read_to_string(path)?;
                 match parse_schema::<String>(&source) {
                     Ok(schema) => {
+                        brain.files.push(safe_name);
                         for def in schema.definitions {
                             if let Definition::TypeDefinition(TypeDefinition::Object(obj)) = def
                                 && matches!(
@@ -73,12 +78,16 @@ pub fn scan(root: &Path) -> Result<ProjectBrain> {
                 if doc["services"].is_object() {
                     brain.compose += 1;
                 }
+                if doc["services"].is_object() || doc["paths"].is_object() {
+                    brain.files.push(safe_name);
+                }
                 if let Some(paths) = doc["paths"].as_object() {
                     brain.openapi += paths.len();
                 }
             }
         }
     }
+    brain.files.sort();
     Ok(brain)
 }
 #[test]

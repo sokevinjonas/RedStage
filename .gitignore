@@ -3,3 +3,4 @@
 /web/node_modules/
 /web/dist/
 /fixtures/local/node_modules/
+/workers/playwright-sim/node_modules/

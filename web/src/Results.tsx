@@ -23,6 +23,7 @@ type Run = {
   state: keyof typeof states;
 };
 type Operation = {
+  at_ms?: number;
   step: Step;
   actor: number;
   status: number | null;
@@ -275,6 +276,7 @@ function Detail({ run }: { run: Run }) {
             <thead>
               <tr>
                 {[
+                  "Heure",
                   "Acteur",
                   "Requête",
                   "Statut",
@@ -288,6 +290,11 @@ function Detail({ run }: { run: Run }) {
             <tbody>
               {filtered.map((op) => (
                 <tr key={op.step + op.actor}>
+                  <td>
+                    {op.at_ms
+                      ? new Date(op.at_ms).toLocaleTimeString("fr-FR")
+                      : "—"}
+                  </td>
                   <td>{op.actor}</td>
                   <td>
                     {routes[op.step]}
