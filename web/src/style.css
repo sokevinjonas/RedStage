@@ -512,3 +512,177 @@ pre {
     height: 260px;
   }
 }
+
+/* Chantier 1 — Universal Docker, Connect Project & Pipeline Studio (100% flat, 0 gradient, 0 border-left) */
+.headActions,
+.dockerActions,
+.presetRow,
+.addStepRow,
+.modeSwitch,
+.varBar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+header .headActions {
+  margin-inline-start: auto;
+}
+.dockerHeader {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.dockerActions button,
+.miniBtn,
+.presetRow button,
+.addStepRow button,
+.modeSwitch button {
+  padding: 6px 10px;
+  font-size: 12px;
+}
+.modeSwitch {
+  margin-top: 12px;
+}
+.modeSwitch button[aria-pressed="true"] {
+  background: #14171d;
+  color: #ffffff;
+  border-color: #14171d;
+}
+.connectForm {
+  background: #f8f9fb;
+  border: 1px solid #e2e6ed;
+  border-radius: 8px;
+  padding: 14px;
+  margin-bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.connectForm h3 {
+  margin: 0;
+  font-size: 14px;
+}
+.builder {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+}
+.builder input,
+.builder select,
+.builder textarea {
+  width: 100%;
+  background: #ffffff;
+  color: #14171d;
+  border: 1px solid #d5dbe4;
+  border-radius: 6px;
+  padding: 7px 9px;
+  font: 12px Inter, sans-serif;
+}
+.builder textarea {
+  font-family: monospace;
+  resize: vertical;
+}
+.inlineGrid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.stepList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 360px;
+  overflow: auto;
+}
+.stepCard {
+  margin: 0;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  background: #f8f9fb;
+  border: 1px solid #e2e6ed;
+  border-radius: 8px;
+}
+.stepHead {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.stepHead button {
+  padding: 6px;
+}
+.badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 99px;
+  font: 700 11px monospace;
+  background: #eff6ff;
+  color: #1d4ed8;
+  border: 1px solid #bfdbfe;
+  white-space: nowrap;
+}
+.badge-race {
+  background: #fdf2f4;
+  color: #c81e3a;
+  border-color: #f5c2cb;
+}
+.badge-swarm {
+  background: #fffbeb;
+  color: #b45309;
+  border-color: #fde68a;
+}
+.badge-cli {
+  background: #f3f4f6;
+  color: #374151;
+  border-color: #d1d5db;
+}
+.universalOutcome {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.stepOutcomes {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.outcomeCard {
+  margin: 0;
+  padding: 11px 12px;
+  background: #f8f9fb;
+  border: 1px solid #e2e6ed;
+  border-radius: 8px;
+}
+.outcomeTop {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.errBadge {
+  background: #fdf2f4;
+  color: #c81e3a;
+  border-color: #f5c2cb;
+}
+.assertList {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 6px;
+}
+.previewBox {
+  background: #14171d;
+  color: #d4dae4;
+  padding: 8px 10px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  margin-top: 8px;
+}

@@ -1,19 +1,123 @@
-use anyhow::Result;
+use anyhow::{Context, Result, bail, ensure};
 use bollard::{
     Docker,
-    query_parameters::{ListContainersOptionsBuilder, LogsOptionsBuilder, StatsOptionsBuilder},
+    query_parameters::{
+        InspectContainerOptionsBuilder, ListContainersOptionsBuilder, LogsOptionsBuilder,
+        StatsOptionsBuilder,
+    },
 };
 use futures_util::{StreamExt, stream};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::{Path, PathBuf},
+    process::Stdio,
+};
+use tokio::{
+    io::AsyncWriteExt,
+    process::Command,
+    time::{Duration, timeout},
+};
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
 pub struct Container {
     pub name: String,
+    pub service: String,
+    pub image: String,
+    pub state: String,
     pub status: String,
+    pub healthy: bool,
     pub ports: Vec<u16>,
     pub memory: Option<u64>,
     pub cpu: Option<f64>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct DockerStack {
+    pub project: String,
+    pub working_dir: Option<String>,
+    pub config_files: Vec<String>,
+    pub db_container: Option<String>,
+    pub has_snapshot: bool,
+    pub snapshot_bytes: Option<u64>,
+    pub healthy_count: usize,
+    pub running_count: usize,
+    pub containers: Vec<Container>,
+}
+
+fn snapshot_path(project: &str) -> Result<PathBuf> {
+    ensure!(
+        !project.is_empty()
+            && project
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')),
+        "Nom de stack Docker invalide"
+    );
+    Ok(PathBuf::from(".redstage/snapshots").join(format!("{project}.dump")))
+}
+
+async fn map_container(docker: Docker, item: bollard::models::ContainerSummary) -> Container {
+    let id = item.id.clone().unwrap_or_default();
+    let state = item
+        .state
+        .as_ref()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let running = state.eq_ignore_ascii_case("running");
+    let stats = if running {
+        let options = StatsOptionsBuilder::default().stream(false).build();
+        docker
+            .stats(&id, Some(options))
+            .next()
+            .await
+            .and_then(Result::ok)
+    } else {
+        None
+    };
+    let cpu = stats.as_ref().and_then(|s| {
+        let now = s.cpu_stats.as_ref()?;
+        let before = s.precpu_stats.as_ref()?;
+        let system = now
+            .system_cpu_usage?
+            .checked_sub(before.system_cpu_usage?)?;
+        let delta = now
+            .cpu_usage
+            .as_ref()?
+            .total_usage?
+            .checked_sub(before.cpu_usage.as_ref()?.total_usage?)?;
+        (system > 0).then_some(100.0 * delta as f64 * now.online_cpus? as f64 / system as f64)
+    });
+    let status = item.status.unwrap_or_default();
+    let labels = item.labels.unwrap_or_default();
+    let mut ports: Vec<u16> = item
+        .ports
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|p| p.public_port)
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    Container {
+        name: item
+            .names
+            .unwrap_or_default()
+            .first()
+            .map(|s| s.trim_start_matches('/').to_string())
+            .unwrap_or_default(),
+        service: labels
+            .get("com.docker.compose.service")
+            .cloned()
+            .unwrap_or_default(),
+        image: item.image.unwrap_or_default(),
+        state,
+        healthy: status.contains("(healthy)"),
+        status,
+        ports,
+        memory: stats.and_then(|s| s.memory_stats?.usage),
+        cpu,
+    }
 }
 
 pub async fn inspect(project: &str) -> Result<Vec<Container>> {
@@ -27,54 +131,121 @@ pub async fn inspect(project: &str) -> Result<Vec<Container>> {
         .build();
     let list = docker.list_containers(Some(opts)).await?;
     let mut result: Vec<_> = stream::iter(list)
-        .map(|item| {
-            let docker = docker.clone();
-            async move {
-                let id = item.id.unwrap_or_default();
-                let options = StatsOptionsBuilder::default().stream(false).build();
-                let stats = docker
-                    .stats(&id, Some(options))
-                    .next()
-                    .await
-                    .and_then(Result::ok);
-                let cpu = stats.as_ref().and_then(|s| {
-                    let now = s.cpu_stats.as_ref()?;
-                    let before = s.precpu_stats.as_ref()?;
-                    let system = now
-                        .system_cpu_usage?
-                        .checked_sub(before.system_cpu_usage?)?;
-                    let delta = now
-                        .cpu_usage
-                        .as_ref()?
-                        .total_usage?
-                        .checked_sub(before.cpu_usage.as_ref()?.total_usage?)?;
-                    (system > 0)
-                        .then_some(100.0 * delta as f64 * now.online_cpus? as f64 / system as f64)
-                });
-                Container {
-                    name: item
-                        .names
-                        .unwrap_or_default()
-                        .first()
-                        .map(|s| s.trim_start_matches('/').to_string())
-                        .unwrap_or_default(),
-                    status: item.status.unwrap_or_default(),
-                    ports: item
-                        .ports
-                        .unwrap_or_default()
-                        .iter()
-                        .filter_map(|p| p.public_port)
-                        .collect(),
-                    memory: stats.and_then(|s| s.memory_stats?.usage),
-                    cpu,
-                }
-            }
-        })
+        .map(|item| map_container(docker.clone(), item))
         .buffer_unordered(8)
         .collect()
         .await;
     result.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(result)
+}
+
+/// Auto-discover all Docker Compose stacks (and standalone containers) present on the local daemon.
+pub async fn discover_stacks() -> Result<Vec<DockerStack>> {
+    let docker = Docker::connect_with_local_defaults()?;
+    let opts = ListContainersOptionsBuilder::default().all(true).build();
+    let list = docker.list_containers(Some(opts)).await?;
+
+    let mut meta: BTreeMap<String, (Option<String>, Vec<String>)> = BTreeMap::new();
+    let mut grouped: BTreeMap<String, Vec<bollard::models::ContainerSummary>> = BTreeMap::new();
+
+    for item in list {
+        let project = item
+            .labels
+            .as_ref()
+            .and_then(|l| l.get("com.docker.compose.project"))
+            .cloned()
+            .unwrap_or_else(|| "standalone".into());
+        let entry = meta.entry(project.clone()).or_insert((None, Vec::new()));
+        if entry.0.is_none() {
+            entry.0 = item
+                .labels
+                .as_ref()
+                .and_then(|l| l.get("com.docker.compose.project.working_dir"))
+                .cloned();
+        }
+        if entry.1.is_empty()
+            && let Some(files) = item
+                .labels
+                .as_ref()
+                .and_then(|l| l.get("com.docker.compose.project.config_files"))
+        {
+            entry.1 = files
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        grouped.entry(project).or_default().push(item);
+    }
+
+    let mut stacks = Vec::new();
+    for (project, items) in grouped {
+        let mut containers: Vec<_> = stream::iter(items)
+            .map(|item| map_container(docker.clone(), item))
+            .buffer_unordered(8)
+            .collect()
+            .await;
+        containers.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let db_container = containers
+            .iter()
+            .find(|c| {
+                c.image.to_lowercase().contains("postgres")
+                    || c.service.to_lowercase().contains("postgres")
+                    || c.name.to_lowercase().contains("postgres")
+            })
+            .map(|c| c.name.clone());
+        let healthy_count = containers.iter().filter(|c| c.healthy).count();
+        let running_count = containers
+            .iter()
+            .filter(|c| c.state.eq_ignore_ascii_case("running"))
+            .count();
+        let (has_snapshot, snapshot_bytes) = snapshot_path(&project)
+            .ok()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| (true, Some(m.len())))
+            .unwrap_or((false, None));
+        let (working_dir, config_files) = meta.remove(&project).unwrap_or((None, Vec::new()));
+
+        stacks.push(DockerStack {
+            project,
+            working_dir,
+            config_files,
+            db_container,
+            has_snapshot,
+            snapshot_bytes,
+            healthy_count,
+            running_count,
+            containers,
+        });
+    }
+    Ok(stacks)
+}
+
+pub async fn tail_logs(container: &str, lines: usize) -> Result<Vec<String>> {
+    ensure!(
+        !container.is_empty()
+            && container
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')),
+        "Nom de conteneur invalide"
+    );
+    let docker = Docker::connect_with_local_defaults()?;
+    let options = LogsOptionsBuilder::default()
+        .stdout(true)
+        .stderr(true)
+        .tail(&lines.clamp(1, 200).to_string())
+        .build();
+    let mut stream = docker.logs(container, Some(options));
+    let mut out = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let line = chunk?.to_string();
+        let trimmed = line.trim_end();
+        if !trimmed.is_empty() {
+            out.push(redstage_core::redact_inline(trimmed));
+        }
+    }
+    Ok(out)
 }
 
 pub async fn watch(name: String, events: tokio::sync::broadcast::Sender<String>) -> Result<()> {
@@ -87,35 +258,205 @@ pub async fn watch(name: String, events: tokio::sync::broadcast::Sender<String>)
         .build();
     let mut logs = docker.logs(&name, Some(options));
     while let Some(line) = logs.next().await {
-        let text = line?.to_string().to_lowercase();
+        let raw = line?.to_string();
+        let text = raw.to_lowercase();
         let category = if text.contains("otp") {
-            "OTP masqué"
-        } else if text.contains("500") {
-            "HTTP 500 possible"
+            "OTP dev détecté (masqué)".to_string()
+        } else if text.contains("500") || text.contains("exceptionshandler") {
+            format!(
+                "Erreur serveur possible · {}",
+                redstage_core::redact_inline(raw.trim())
+                    .chars()
+                    .take(140)
+                    .collect::<String>()
+            )
         } else if text.contains("sql") || text.contains("error:") {
-            "Erreur SQL possible"
+            format!(
+                "Erreur SQL/runtime · {}",
+                redstage_core::redact_inline(raw.trim())
+                    .chars()
+                    .take(140)
+                    .collect::<String>()
+            )
         } else {
             continue;
         };
-        let _ = events.send(format!("{name} · {category}"));
+        let _ = events.send(format!("[DOCKER] {name} · {category}"));
     }
     Ok(())
 }
 
-/// Only the disposable Compose fixture can be modified.
+async fn resolve_postgres_env(container: &str) -> Result<(String, String)> {
+    let docker = Docker::connect_with_local_defaults()?;
+    let info = docker
+        .inspect_container(
+            container,
+            Some(InspectContainerOptionsBuilder::default().build()),
+        )
+        .await?;
+    let envs = info.config.and_then(|c| c.env).unwrap_or_default();
+    let mut user = "postgres".to_string();
+    let mut db = "postgres".to_string();
+    for kv in envs {
+        if let Some(val) = kv.strip_prefix("POSTGRES_USER=")
+            && !val.is_empty()
+        {
+            user = val.to_string();
+        } else if let Some(val) = kv.strip_prefix("POSTGRES_DB=")
+            && !val.is_empty()
+        {
+            db = val.to_string();
+        }
+    }
+    Ok((user, db))
+}
+
+/// Safe Docker Compose & Postgres Snapshot/Restore/Purge actions on any discovered local dev stack.
+pub async fn stack_action(
+    project: &str,
+    action: &str,
+    db_container_override: Option<&str>,
+) -> Result<String> {
+    let stacks = discover_stacks().await?;
+    let stack = stacks
+        .into_iter()
+        .find(|s| s.project == project)
+        .context("Stack Docker introuvable")?;
+
+    match action {
+        "start" | "restart" => {
+            let working_dir = stack
+                .working_dir
+                .as_deref()
+                .context("Répertoire Compose introuvable pour cette stack")?;
+            let mut cmd = Command::new("docker");
+            cmd.args([
+                "--host",
+                "unix:///var/run/docker.sock",
+                "compose",
+                "-p",
+                project,
+            ]);
+            for file in &stack.config_files {
+                cmd.args(["-f", file]);
+            }
+            cmd.arg(action).current_dir(working_dir).kill_on_drop(true);
+            let output = timeout(Duration::from_secs(60), cmd.output()).await??;
+            ensure!(
+                output.status.success(),
+                "Échec docker compose {action}: {}",
+                redstage_core::redact_inline(&String::from_utf8_lossy(&output.stderr))
+            );
+            Ok(format!("Stack {project} : {action} terminé"))
+        }
+        "snapshot" => {
+            let db_container = db_container_override
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or(stack.db_container)
+                .context("Aucun conteneur PostgreSQL détecté dans cette stack")?;
+            let (pg_user, pg_db) = resolve_postgres_env(&db_container).await?;
+            let dump_file = snapshot_path(project)?;
+            if let Some(parent) = dump_file.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let output = timeout(
+                Duration::from_secs(60),
+                Command::new("docker")
+                    .args([
+                        "--host",
+                        "unix:///var/run/docker.sock",
+                        "exec",
+                        "-i",
+                        &db_container,
+                        "pg_dump",
+                        "-U",
+                        &pg_user,
+                        "-Fc",
+                        &pg_db,
+                    ])
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await??;
+            ensure!(
+                output.status.success(),
+                "Échec pg_dump sur {db_container}: {}",
+                redstage_core::redact_inline(&String::from_utf8_lossy(&output.stderr))
+            );
+            tokio::fs::write(&dump_file, &output.stdout).await?;
+            Ok(format!(
+                "Snapshot {project} créé ({} Ko) depuis {db_container}/{pg_db}",
+                output.stdout.len() / 1024
+            ))
+        }
+        "restore" => {
+            let db_container = db_container_override
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or(stack.db_container)
+                .context("Aucun conteneur PostgreSQL détecté dans cette stack")?;
+            let dump_file = snapshot_path(project)?;
+            ensure!(dump_file.is_file(), "Aucun snapshot trouvé pour {project}");
+            let bytes = tokio::fs::read(&dump_file).await?;
+            let (pg_user, pg_db) = resolve_postgres_env(&db_container).await?;
+            let mut child = Command::new("docker")
+                .args([
+                    "--host",
+                    "unix:///var/run/docker.sock",
+                    "exec",
+                    "-i",
+                    &db_container,
+                    "pg_restore",
+                    "-U",
+                    &pg_user,
+                    "--single-transaction",
+                    "--clean",
+                    "--if-exists",
+                    "-d",
+                    &pg_db,
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(&bytes).await?;
+                drop(stdin);
+            }
+            let output = timeout(Duration::from_secs(60), child.wait_with_output()).await??;
+            ensure!(
+                output.status.success(),
+                "Échec pg_restore sur {db_container}: {}",
+                redstage_core::redact_inline(&String::from_utf8_lossy(&output.stderr))
+            );
+            Ok(format!(
+                "Snapshot {project} restauré dans {db_container}/{pg_db}"
+            ))
+        }
+        "purge" => {
+            let dump_file = snapshot_path(project)?;
+            if dump_file.is_file() {
+                tokio::fs::remove_file(&dump_file).await?;
+                Ok(format!("Snapshot {project} purgé"))
+            } else {
+                Ok(format!("Aucun snapshot à purger pour {project}"))
+            }
+        }
+        _ => bail!("Action Docker inconnue: {action}"),
+    }
+}
+
+/// Only the disposable Compose fixture can be modified via `redstage fixture`.
 pub async fn fixture_action(project: &redstage_core::Project, action: &str) -> Result<()> {
-    use anyhow::ensure;
-    use tokio::{
-        process::Command,
-        time::{Duration, timeout},
-    };
     ensure!(
         project.project == "redstage-local" && project.cli.allowlist.iter().any(|s| s == action),
         "Action non autorisée"
     );
     let directory = project.root_dir.canonicalize()?;
     ensure!(
-        directory == std::path::Path::new("fixtures/local").canonicalize()?,
+        directory == Path::new("fixtures/local").canonicalize()?,
         "Dossier de test requis"
     );
     let args: &[&str] = match action {
@@ -161,7 +502,7 @@ pub async fn fixture_action(project: &redstage_core::Project, action: &str) -> R
             "-f",
             "/tmp/redstage.dump",
         ],
-        _ => anyhow::bail!("Action inconnue"),
+        _ => bail!("Action inconnue"),
     };
     let result = timeout(
         Duration::from_millis(project.cli.timeout_ms.min(60000)),

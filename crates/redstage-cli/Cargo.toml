@@ -16,6 +16,7 @@ anyhow.workspace = true
 tokio.workspace = true
 redstage-server = {path="../redstage-server"}
 serde_json.workspace = true
+serde_yaml.workspace = true
 redstage-core = {path="../redstage-core"}
 redstage-brain = {path="../redstage-brain"}
 redstage-store = {path="../redstage-store"}

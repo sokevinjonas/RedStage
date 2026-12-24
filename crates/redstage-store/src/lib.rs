@@ -1,12 +1,13 @@
 use anyhow::{Result, ensure};
-use rusqlite::Connection;
-use std::path::PathBuf;
+use redstage_core::WorkspaceProfile;
+use rusqlite::{Connection, OptionalExtension};
+use std::{collections::BTreeMap, path::PathBuf};
 
 fn migrate(db: &mut Connection) -> Result<()> {
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    ensure!(version <= 3, "Base SQLite plus récente que RedStage");
+    ensure!(version <= 4, "Base SQLite plus récente que RedStage");
     if version == 0 {
         tx.execute_batch(include_str!("../001.sql"))?;
     }
@@ -15,6 +16,9 @@ fn migrate(db: &mut Connection) -> Result<()> {
     }
     if version < 3 {
         tx.execute_batch(include_str!("../003.sql"))?;
+    }
+    if version < 4 {
+        tx.execute_batch(include_str!("../004.sql"))?;
     }
     tx.commit()?;
     Ok(())
@@ -36,6 +40,7 @@ pub async fn save_brain(directory: PathBuf, root: PathBuf, summary: String) -> R
     })
     .await?
 }
+
 async fn with_runs<T: Send + 'static>(
     action: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
 ) -> Result<T> {
@@ -59,6 +64,7 @@ pub async fn recover_runs() -> Result<()> {
     })
     .await
 }
+
 pub async fn start_run(actors: usize, node: bool) -> Result<i64> {
     with_runs(move |db| {
         db.execute(
@@ -69,6 +75,7 @@ pub async fn start_run(actors: usize, node: bool) -> Result<i64> {
     })
     .await
 }
+
 pub async fn finish_run(id: i64, state: &'static str, report: String) -> Result<()> {
     with_runs(move |db| {
         ensure!(
@@ -82,17 +89,26 @@ pub async fn finish_run(id: i64, state: &'static str, report: String) -> Result<
     })
     .await
 }
+
 pub async fn history() -> Result<Vec<serde_json::Value>> {
-    with_runs(|db|{
- let mut query=db.prepare("SELECT id,started,actors,node,state FROM runs ORDER BY id DESC LIMIT 100")?;
- let rows=query.query_map([],|row|Ok(serde_json::json!({
- "id":row.get::<_,i64>(0)?,"started":row.get::<_,i64>(1)?,"actors":row.get::<_,usize>(2)?,"node":row.get::<_,bool>(3)?,"state":row.get::<_,String>(4)?
- })))?;
- Ok(rows.collect::<rusqlite::Result<_>>()?)
- }).await
+    with_runs(|db| {
+        let mut query =
+            db.prepare("SELECT id,started,actors,node,state FROM runs ORDER BY id DESC LIMIT 100")?;
+        let rows = query.query_map([], |row| {
+            Ok(serde_json::json!({
+                "id": row.get::<_, i64>(0)?,
+                "started": row.get::<_, i64>(1)?,
+                "actors": row.get::<_, usize>(2)?,
+                "node": row.get::<_, bool>(3)?,
+                "state": row.get::<_, String>(4)?
+            }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    })
+    .await
 }
+
 pub async fn report(id: i64) -> Result<Option<String>> {
-    use rusqlite::OptionalExtension;
     with_runs(move |db| {
         Ok(db
             .query_row("SELECT report FROM runs WHERE id=?", [id], |row| {
@@ -103,9 +119,104 @@ pub async fn report(id: i64) -> Result<Option<String>> {
     })
     .await
 }
+
+pub async fn list_workspaces() -> Result<Vec<WorkspaceProfile>> {
+    with_runs(|db| {
+        let mut stmt = db.prepare(
+            "SELECT id, name, root_dir, compose_project, db_container, targets_json, allowlist_json, updated_at
+             FROM workspaces ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let targets_raw: String = row.get(5)?;
+            let allowlist_raw: String = row.get(6)?;
+            Ok(WorkspaceProfile {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                root_dir: row.get(2)?,
+                compose_project: row.get(3)?,
+                db_container: row.get(4)?,
+                targets: serde_json::from_str::<BTreeMap<String, String>>(&targets_raw)
+                    .unwrap_or_default(),
+                allowlist: serde_json::from_str::<Vec<String>>(&allowlist_raw).unwrap_or_default(),
+                updated_at: row.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    })
+    .await
+}
+
+pub async fn upsert_workspace(profile: WorkspaceProfile) -> Result<WorkspaceProfile> {
+    with_runs(move |db| {
+        let targets_json = serde_json::to_string(&profile.targets)?;
+        let allowlist_json = serde_json::to_string(&profile.allowlist)?;
+        db.execute(
+            "INSERT INTO workspaces(id, name, root_dir, compose_project, db_container, targets_json, allowlist_json, updated_at)
+             VALUES(?, ?, ?, ?, ?, ?, ?, unixepoch())
+             ON CONFLICT(id) DO UPDATE SET
+               name=excluded.name,
+               root_dir=excluded.root_dir,
+               compose_project=excluded.compose_project,
+               db_container=excluded.db_container,
+               targets_json=excluded.targets_json,
+               allowlist_json=excluded.allowlist_json,
+               updated_at=unixepoch()",
+            rusqlite::params![
+                profile.id,
+                profile.name,
+                profile.root_dir,
+                profile.compose_project,
+                profile.db_container,
+                targets_json,
+                allowlist_json
+            ],
+        )?;
+        Ok(profile)
+    })
+    .await
+}
+
+pub async fn get_workspace(id: String) -> Result<Option<WorkspaceProfile>> {
+    with_runs(move |db| {
+        let mut stmt = db.prepare(
+            "SELECT id, name, root_dir, compose_project, db_container, targets_json, allowlist_json, updated_at
+             FROM workspaces WHERE id=?",
+        )?;
+        let item = stmt
+            .query_row([id], |row| {
+                let targets_raw: String = row.get(5)?;
+                let allowlist_raw: String = row.get(6)?;
+                Ok(WorkspaceProfile {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    root_dir: row.get(2)?,
+                    compose_project: row.get(3)?,
+                    db_container: row.get(4)?,
+                    targets: serde_json::from_str::<BTreeMap<String, String>>(&targets_raw)
+                        .unwrap_or_default(),
+                    allowlist: serde_json::from_str::<Vec<String>>(&allowlist_raw)
+                        .unwrap_or_default(),
+                    updated_at: row.get(7)?,
+                })
+            })
+            .optional()?;
+        Ok(item)
+    })
+    .await
+}
+
+pub async fn delete_workspace(id: String) -> Result<()> {
+    with_runs(move |db| {
+        db.execute("DELETE FROM workspaces WHERE id=?", [id])?;
+        Ok(())
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[tokio::test]
     async fn persistent() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("redstage-test-{}", std::process::id()));
@@ -115,8 +226,14 @@ mod tests {
         for (sql, want) in [
             ("PRAGMA journal_mode", "wal"),
             ("SELECT summary FROM brain", "***REDACTED***"),
+            ("PRAGMA user_version", "4"),
         ] {
-            assert_eq!(db.query_row(sql, [], |r| r.get::<_, String>(0))?, want);
+            let value = if sql.contains("user_version") {
+                db.query_row(sql, [], |r| r.get::<_, i64>(0))?.to_string()
+            } else {
+                db.query_row(sql, [], |r| r.get::<_, String>(0))?
+            };
+            assert_eq!(value, want);
         }
         drop(db);
         std::fs::remove_dir_all(dir)?;

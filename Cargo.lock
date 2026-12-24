@@ -1353,6 +1353,7 @@ dependencies = [
  "redstage-store",
  "redstage-swarm",
  "serde_json",
+ "serde_yaml",
  "tokio",
 ]
 

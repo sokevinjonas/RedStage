@@ -1,6 +1,11 @@
 import { Results } from "./Results";
 import { Stage } from "./Stage";
 import { Audit } from "./Audit";
+import {
+  PipelineBuilder,
+  PipelineSpec,
+  ligeoDefaultPreset,
+} from "./PipelineStudio";
 import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -8,10 +13,13 @@ import {
   CircleStop,
   ChevronDown,
   CodeXml,
+  Database,
   FileText,
+  FolderPlus,
   LockKeyhole,
   Play,
   RefreshCw,
+  RotateCcw,
   Scan,
   ShieldCheck,
   Terminal,
@@ -24,17 +32,77 @@ import "./style.css";
 
 type Container = {
   name: string;
+  service: string;
+  image: string;
+  state: string;
   status: string;
+  healthy: boolean;
   ports: number[];
   cpu: number | null;
   memory: number | null;
 };
+type DockerStack = {
+  project: string;
+  workingDir: string | null;
+  configFiles: string[];
+  dbContainer: string | null;
+  hasSnapshot: boolean;
+  snapshotBytes: number | null;
+  healthyCount: number;
+  runningCount: number;
+  containers: Container[];
+};
+type GraphqlOp = {
+  kind: string;
+  name: string;
+  args: string[];
+  returnType: string;
+};
+type OpenApiRoute = {
+  method: string;
+  path: string;
+  summary: string;
+};
+type ComposeService = {
+  file: string;
+  name: string;
+  image: string;
+  ports: string[];
+};
+type MarkdownDoc = {
+  path: string;
+  title: string;
+  headings: string[];
+  excerpt: string;
+};
+type ProjectBrain = {
+  files: string[];
+  markdown: number;
+  compose: number;
+  graphql: number;
+  openapi: number;
+  invalid: number;
+  graphqlOps?: GraphqlOp[];
+  openapiRoutes?: OpenApiRoute[];
+  composeServices?: ComposeService[];
+  markdownDocs?: MarkdownDoc[];
+};
 type Project = {
   name: string;
+  rootDir?: string;
   maxRps: number;
-  brain: { files: string[] } & Record<string, number | string[]>;
+  brain: ProjectBrain;
 };
-const stacks = ["redstage-local", "ligeo-dev"];
+type WorkspaceProfile = {
+  id: string;
+  name: string;
+  rootDir: string;
+  composeProject: string;
+  dbContainer: string;
+  targets: Record<string, string>;
+  allowlist: string[];
+};
+
 const labels: Record<string, string> = {
   markdown: "Documents Markdown",
   compose: "Fichiers Compose",
@@ -49,12 +117,13 @@ function Studio() {
   const currentScreen = useRef(screen);
   function openScreen(next: string) {
     currentScreen.current = next;
-    if (next !== "docker") selectStack(stacks[0]);
     setTerminalOpen(true);
     navigate(next);
   }
-  const [stack, selectStack] = useState(stacks[0]);
-  const [containers, setContainers] = useState<Record<string, Container[]>>({});
+
+  const [stacks, setStacks] = useState<DockerStack[]>([]);
+  const [workspaces, setWorkspaces] = useState<WorkspaceProfile[]>([]);
+  const [stack, selectStack] = useState("ligeo-dev");
   const [project, setProject] = useState<Project>();
   const [logs, setLogs] = useState<string[]>([]);
   const [search, setSearch] = useState("");
@@ -62,45 +131,86 @@ function Studio() {
   const [connected, setConnected] = useState(false);
   const [revision, refreshRuns] = useState(0);
   const [running, setRunning] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [dockerBusy, setDockerBusy] = useState("");
+  const [terminalOpen, setTerminalOpen] = useState(true);
+
+  // Connect custom project modal/form state
+  const [showConnect, setShowConnect] = useState(false);
+  const [newName, setNewName] = useState("");
+  const [newRoot, setNewRoot] = useState("");
+  const [newCompose, setNewCompose] = useState("");
+  const [newApiUrl, setNewApiUrl] = useState("http://127.0.0.1:3000/graphql");
+  const [connectError, setConnectError] = useState("");
+
+  // RS-03 Pipeline mode ("universal" | "fixture")
+  const [pipelineMode, setPipelineMode] = useState<"universal" | "fixture">(
+    "universal",
+  );
+  const [spec, setSpec] = useState<PipelineSpec>(() => ligeoDefaultPreset());
   const [actors, setActors] = useState(20);
   const [node, setNode] = useState(true);
-  const [busy, setBusy] = useState(false);
-  const [terminalOpen, setTerminalOpen] = useState(true);
+
   const output = useRef<HTMLPreElement>(null);
+
   function log(message: string) {
     const line = "[" + new Date().toLocaleTimeString("fr-FR") + "]  " + message;
     setLogs((previous) => [...previous.slice(-1999), line]);
   }
+
   async function refresh() {
     setBusy(true);
     try {
-      const response = await fetch("/api/docker");
-      if (!response.ok) throw Error();
-      setContainers(await response.json());
+      const [dockerRes, wsRes] = await Promise.all([
+        fetch("/api/docker"),
+        fetch("/api/workspaces"),
+      ]);
+      if (!dockerRes.ok) throw Error();
+      const dockerJson = await dockerRes.json();
+      const discovered: DockerStack[] = dockerJson.stacks ?? [];
+      setStacks(discovered);
+      if (wsRes.ok) {
+        setWorkspaces(await wsRes.json());
+      }
+      if (
+        discovered.length > 0 &&
+        !discovered.some((s) => s.project === stack)
+      ) {
+        const preferred =
+          discovered.find((s) => s.project === "ligeo-dev") ?? discovered[0];
+        selectStack(preferred.project);
+      }
     } catch {
-      setContainers({});
+      setStacks([]);
       log("Docker indisponible · vérifier le socket local");
     } finally {
       setBusy(false);
     }
   }
+
   useEffect(() => {
     const controller = new AbortController();
     setProject(undefined);
     fetch("/api/project?stack=" + encodeURIComponent(stack), {
       signal: controller.signal,
     })
-      .then((r) => r.json())
-      .then((p) => {
+      .then((r) => {
+        if (!r.ok) throw Error();
+        return r.json();
+      })
+      .then((p: Project) => {
         setProject(p);
-        log("Projet indexé · " + p.name);
+        log(
+          `Projet indexé · ${p.name} (${p.brain.graphql} ops GraphQL, ${p.brain.markdown} .md, ${p.brain.openapi} OpenAPI)`,
+        );
       })
       .catch(() => {
         if (!controller.signal.aborted)
-          log("Dossier indisponible pour " + stack);
+          log("Dossier projet introuvable pour " + stack);
       });
     return () => controller.abort();
   }, [stack]);
+
   useEffect(() => {
     refresh();
     const timer = setInterval(refresh, 10000);
@@ -132,47 +242,160 @@ function Studio() {
       ws.close();
     };
   }, []);
+
   useEffect(() => {
     if (follow && output.current)
       output.current.scrollTop = output.current.scrollHeight;
   }, [logs, terminalOpen, follow, search]);
-  async function submit() {
+
+  async function runDockerAction(action: string) {
+    setDockerBusy(action);
     try {
-      const response = await fetch(running ? "/api/cancel" : "/api/run", {
+      const res = await fetch("/api/docker/action", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ actors, node }),
+        body: JSON.stringify({
+          stack,
+          action,
+          dbContainer: activeStack?.dbContainer ?? undefined,
+        }),
       });
+      const json = await res.json();
+      if (!res.ok) {
+        log("[DOCKER] Erreur · " + (json.error || "Action refusée"));
+      } else {
+        await refresh();
+      }
+    } catch {
+      log("[DOCKER] Impossible d'exécuter l'action " + action);
+    } finally {
+      setDockerBusy("");
+    }
+  }
+
+  async function inspectContainerLogs(containerName: string) {
+    try {
+      const res = await fetch(
+        "/api/docker/logs/" + encodeURIComponent(containerName),
+      );
+      if (!res.ok) throw Error();
+      const data: { container: string; lines: string[] } = await res.json();
+      setTerminalOpen(true);
+      log(`=== Logs ${data.container} (${data.lines.length} lignes) ===`);
+      for (const l of data.lines.slice(-30)) {
+        log(`[${data.container}] ${l}`);
+      }
+    } catch {
+      log(`Impossible de lire les logs de ${containerName}`);
+    }
+  }
+
+  async function saveWorkspace(e: React.FormEvent) {
+    e.preventDefault();
+    setConnectError("");
+    const id = (newCompose || newName)
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "-");
+    try {
+      const res = await fetch("/api/workspaces", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id,
+          name: newName,
+          rootDir: newRoot,
+          composeProject: newCompose || id,
+          dbContainer: "",
+          targets: newApiUrl ? { api: newApiUrl } : {},
+          allowlist: ["node --version", "docker ps", "docker exec"],
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        setConnectError(json.error || "Erreur de validation");
+        return;
+      }
+      setShowConnect(false);
+      setNewName("");
+      setNewRoot("");
+      setNewCompose("");
+      await refresh();
+      selectStack(json.id);
+    } catch {
+      setConnectError("Connexion impossible au serveur RedStage");
+    }
+  }
+
+  async function submitPipeline() {
+    try {
+      if (running) {
+        await fetch("/api/cancel", { method: "POST" });
+        refreshRuns((n) => n + 1);
+        return;
+      }
+      const response =
+        pipelineMode === "universal"
+          ? await fetch("/api/pipeline/run", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                ...spec,
+                rootDir: spec.rootDir || project?.rootDir,
+              }),
+            })
+          : await fetch("/api/run", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ actors, node }),
+            });
+
       if (response.status === 409) {
         setRunning(true);
         log("Une exécution est déjà active");
         return;
       }
-      if (!response.ok) throw Error();
+      if (!response.ok) {
+        const err = await response.json().catch(() => ({}));
+        log("Refusé · " + (err.error || "Vérifier les paramètres"));
+        return;
+      }
       refreshRuns((n) => n + 1);
     } catch {
-      log("Commande refusée · vérifier le nombre de sessions et la connexion");
+      log("Commande refusée · vérifier la cible locale et la connexion");
     }
   }
-  const rows = containers[stack] ?? [];
-  const healthy = rows.filter((row) => row.status.includes("(healthy)")).length;
+
+  const stackOptions = Array.from(
+    new Set([
+      ...stacks.map((s) => s.project),
+      ...workspaces.map((w) => w.id),
+    ]),
+  );
+  const activeStack = stacks.find((s) => s.project === stack);
+  const rows = activeStack?.containers ?? [];
+  const healthy = rows.filter((row) => row.healthy).length;
+
   return (
     <div className="studio">
       <aside>
         <h2>
           <Scan className="logo" />
-          RedStage <small>v0.1</small>
+          RedStage <small>v0.2</small>
         </h2>
         <section>
-          <small>Stack Docker active</small>
+          <small>Stack Docker / Projet actif</small>
           <select
             aria-label="Stack Docker"
-            disabled={screen !== "docker"}
             value={stack}
             onChange={(e) => selectStack(e.target.value)}
           >
-            {stacks.map((s) => (
-              <option key={s}>{s}</option>
+            {stackOptions.length === 0 && (
+              <option value={stack}>{stack}</option>
+            )}
+            {stackOptions.map((s) => (
+              <option key={s} value={s}>
+                {s}
+              </option>
             ))}
           </select>
           <span>
@@ -206,8 +429,8 @@ function Studio() {
           Audit défensif
         </button>
         <footer>
-          <LockKeyhole /> Scope Guard <br /> Boucle locale · {project?.maxRps}{" "}
-          req/s
+          <LockKeyhole /> Scope Guard <br /> Boucle locale ·{" "}
+          {project?.maxRps ?? 60} req/s
         </footer>
       </aside>
       <main>
@@ -218,19 +441,24 @@ function Studio() {
               : screen === "audit"
                 ? "Audit défensif et rapports"
                 : pipeline
-                  ? "Orchestrateur API & Commandes CLI"
+                  ? "Orchestrateur API, Race & CLI"
                   : "Connexion Docker & Projet"}
           </h1>
           <a href="/api/docs/" target="_blank">
             API RedStage ↗
           </a>
           {screen === "audit" || screen === "stage" ? (
-            <em>redstage-local</em>
+            <em>{stack}</em>
           ) : pipeline ? (
             <button
               className="primary"
-              disabled={!connected || !actors || actors > 500 || actors < 1}
-              onClick={submit}
+              disabled={
+                !connected ||
+                (pipelineMode === "universal"
+                  ? spec.steps.length === 0
+                  : !actors || actors > 500 || actors < 1)
+              }
+              onClick={submitPipeline}
             >
               {running ? (
                 <>
@@ -245,12 +473,19 @@ function Studio() {
               )}
             </button>
           ) : (
-            <button disabled={busy} onClick={refresh}>
-              <RefreshCw />
-              {busy ? "Analyse…" : "Scanner Docker"}
-            </button>
+            <div className="headActions">
+              <button onClick={() => setShowConnect((v) => !v)}>
+                <FolderPlus />
+                Connecter un projet
+              </button>
+              <button disabled={busy} onClick={refresh}>
+                <RefreshCw />
+                {busy ? "Analyse…" : "Scanner Docker"}
+              </button>
+            </div>
           )}
         </header>
+
         <div
           className={
             screen === "stage" || screen === "audit"
@@ -268,38 +503,69 @@ function Studio() {
             <>
               {pipeline ? (
                 <article className="side">
-                  <h2>Pipeline d’exécution</h2>{" "}
-                  <label>
-                    Sessions isolées{" "}
-                    <input
-                      type="number"
-                      min="1"
-                      max="500"
-                      value={actors}
+                  <h2>Pipeline d’exécution</h2>
+                  <div className="modeSwitch">
+                    <button
+                      type="button"
+                      aria-pressed={pipelineMode === "universal"}
                       disabled={running}
-                      onChange={(e) => setActors(Number(e.target.value))}
+                      onClick={() => setPipelineMode("universal")}
+                    >
+                      Universel (API/Race/CLI)
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={pipelineMode === "fixture"}
+                      disabled={running}
+                      onClick={() => setPipelineMode("fixture")}
+                    >
+                      Fixture locale
+                    </button>
+                  </div>
+
+                  {pipelineMode === "universal" ? (
+                    <PipelineBuilder
+                      spec={spec}
+                      disabled={running}
+                      rootDir={project?.rootDir}
+                      onChange={setSpec}
                     />
-                  </label>
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={node}
-                      disabled={running}
-                      onChange={(e) => setNode(e.target.checked)}
-                    />{" "}
-                    CLI · node --version
-                  </label>
-                  <section>
-                    <b>REST</b> Ouvrir les sessions<code>POST /session</code>
-                  </section>
-                  <section>
-                    <b>GraphQL</b> Vérifier les identités
-                    <code>{"{ me { id } }"}</code>
-                  </section>
-                  <section>
-                    <b>WS</b> Confirmer chaque session
-                    <code>ws://127.0.0.1:44100</code>
-                  </section>
+                  ) : (
+                    <>
+                      <label>
+                        Sessions isolées (fixture)
+                        <input
+                          type="number"
+                          min="1"
+                          max="500"
+                          value={actors}
+                          disabled={running}
+                          onChange={(e) => setActors(Number(e.target.value))}
+                        />
+                      </label>
+                      <label>
+                        <input
+                          type="checkbox"
+                          checked={node}
+                          disabled={running}
+                          onChange={(e) => setNode(e.target.checked)}
+                        />{" "}
+                        CLI · node --version
+                      </label>
+                      <section>
+                        <b>REST</b> Ouvrir les sessions
+                        <code>POST /session</code>
+                      </section>
+                      <section>
+                        <b>GraphQL</b> Vérifier les identités
+                        <code>{"{ me { id } }"}</code>
+                      </section>
+                      <section>
+                        <b>WS</b> Confirmer chaque session
+                        <code>ws://127.0.0.1:44100</code>
+                      </section>
+                    </>
+                  )}
                 </article>
               ) : (
                 <div className="side">
@@ -309,66 +575,204 @@ function Studio() {
                       Connaissance projet
                     </h2>
                     <p>
-                      {project?.name ??
-                        (stack === "ligeo-dev"
-                          ? "Définir REDSTAGE_LIGEO_ROOT au démarrage pour indexer le dossier."
-                          : "Indexation…")}
+                      {project
+                        ? `${project.name} · ${project.rootDir ?? ""}`
+                        : "Indexation du dossier…"}
                     </p>
                     {Object.entries(project?.brain ?? {})
-                      .filter(([key]) => key !== "files")
+                      .filter(([key]) => key in labels)
                       .map(([key, n]) => (
                         <section key={key}>
-                          {labels[key]} <em>{n}</em>
+                          {labels[key]} <em>{String(n)}</em>
                         </section>
                       ))}
-                    {project?.brain.files && (
-                      <details className="fileList">
-                        <summary>
-                          Fichiers indexés ({project.brain.files.length})
-                        </summary>
-                        {project.brain.files.map((file, index) => (
-                          <code key={index}>{file}</code>
-                        ))}
-                      </details>
-                    )}
+
+                    {project?.brain.graphqlOps &&
+                      project.brain.graphqlOps.length > 0 && (
+                        <details className="fileList">
+                          <summary>
+                            Opérations GraphQL ({project.brain.graphqlOps.length})
+                          </summary>
+                          {project.brain.graphqlOps.slice(0, 80).map((op, idx) => (
+                            <code key={idx}>
+                              [{op.kind}] {op.name}({op.args.join(", ")}) →{" "}
+                              {op.returnType}
+                            </code>
+                          ))}
+                        </details>
+                      )}
+
+                    {project?.brain.openapiRoutes &&
+                      project.brain.openapiRoutes.length > 0 && (
+                        <details className="fileList">
+                          <summary>
+                            Routes OpenAPI ({project.brain.openapiRoutes.length})
+                          </summary>
+                          {project.brain.openapiRoutes.map((r, idx) => (
+                            <code key={idx}>
+                              {r.method} {r.path}{" "}
+                              {r.summary ? "· " + r.summary : ""}
+                            </code>
+                          ))}
+                        </details>
+                      )}
+
+                    {project?.brain.markdownDocs &&
+                      project.brain.markdownDocs.length > 0 && (
+                        <details className="fileList">
+                          <summary>
+                            Specs Markdown ({project.brain.markdownDocs.length})
+                          </summary>
+                          {project.brain.markdownDocs.map((d, idx) => (
+                            <code key={idx}>
+                              <strong>{d.path}</strong> — {d.title}
+                            </code>
+                          ))}
+                        </details>
+                      )}
                   </article>
                   <article>
                     <h2>
                       <CodeXml />
                       Documentation API
                     </h2>
-                    <a href="/api/openapi.json">/api/openapi.json ↗</a>
+                    <a href="/api/openapi.json" target="_blank">
+                      RedStage OpenAPI JSON ↗
+                    </a>
+                    <a href="/api/docs/" target="_blank">
+                      Swagger UI interactif ↗
+                    </a>
                   </article>
                 </div>
               )}
+
               {pipeline ? (
                 <Results revision={revision} onRunning={setRunning} />
               ) : (
                 <article>
-                  <h2>
-                    Surveillance Docker en direct <em>{stack}</em>
-                  </h2>
-                  <p>Actualisation toutes les 10 secondes</p>
+                  <div className="dockerHeader">
+                    <div>
+                      <h2>
+                        Surveillance Docker en direct <em>{stack}</em>
+                      </h2>
+                      <p>
+                        {activeStack?.workingDir
+                          ? `Dossier Compose détecté : ${activeStack.workingDir}`
+                          : "Actualisation automatique toutes les 10 secondes"}
+                      </p>
+                    </div>
+                    {activeStack && (
+                      <div className="dockerActions">
+                        {activeStack.dbContainer && (
+                          <>
+                            <button
+                              disabled={!!dockerBusy}
+                              onClick={() => runDockerAction("snapshot")}
+                            >
+                              <Database />
+                              {dockerBusy === "snapshot"
+                                ? "Snapshot…"
+                                : activeStack.hasSnapshot
+                                  ? `Snapshot (${Math.round((activeStack.snapshotBytes ?? 0) / 1024)} Ko)`
+                                  : "Snapshot DB"}
+                            </button>
+                            {activeStack.hasSnapshot && (
+                              <>
+                                <button
+                                  disabled={!!dockerBusy}
+                                  onClick={() => runDockerAction("restore")}
+                                >
+                                  <RotateCcw />
+                                  Restaurer
+                                </button>
+                                <button
+                                  disabled={!!dockerBusy}
+                                  onClick={() => runDockerAction("purge")}
+                                >
+                                  Purger
+                                </button>
+                              </>
+                            )}
+                          </>
+                        )}
+                        <button
+                          disabled={!!dockerBusy}
+                          onClick={() => runDockerAction("restart")}
+                        >
+                          <RefreshCw />
+                          Redémarrer
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {showConnect && (
+                    <form className="connectForm" onSubmit={saveWorkspace}>
+                      <h3>Connecter un nouveau projet local</h3>
+                      <div className="inlineGrid">
+                        <input
+                          required
+                          placeholder="Nom (ex. mon-projet)"
+                          value={newName}
+                          onChange={(e) => setNewName(e.target.value)}
+                        />
+                        <input
+                          placeholder="Stack Docker Compose (optionnel)"
+                          value={newCompose}
+                          onChange={(e) => setNewCompose(e.target.value)}
+                        />
+                      </div>
+                      <input
+                        required
+                        placeholder="Chemin absolu du dossier (ex. /home/jonas-dev/Bureau/Ligeo)"
+                        value={newRoot}
+                        onChange={(e) => setNewRoot(e.target.value)}
+                      />
+                      <input
+                        placeholder="URL API locale (ex. http://127.0.0.1:3000/graphql)"
+                        value={newApiUrl}
+                        onChange={(e) => setNewApiUrl(e.target.value)}
+                      />
+                      {connectError && <p role="alert">{connectError}</p>}
+                      <div className="headActions">
+                        <button type="submit" className="primary">
+                          Enregistrer & Indexer
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowConnect(false)}
+                        >
+                          Fermer
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
                   <div className="scroll">
                     <table>
                       <thead>
                         <tr>
-                          {["Conteneur", "Statut", "Ports", "CPU", "RAM"].map(
-                            (title) => (
-                              <th key={title}>{title}</th>
-                            ),
-                          )}
+                          {[
+                            "Conteneur",
+                            "Service",
+                            "Statut",
+                            "Ports",
+                            "CPU",
+                            "RAM",
+                            "Action",
+                          ].map((title) => (
+                            <th key={title}>{title}</th>
+                          ))}
                         </tr>
                       </thead>
                       <tbody>
                         {rows.map((row) => (
                           <tr key={row.name}>
                             <td>{row.name}</td>
+                            <td>{row.service || "—"}</td>
                             <td>
                               <em title={row.status}>
-                                {row.status.includes("(healthy)")
-                                  ? "Healthy"
-                                  : row.status}
+                                {row.healthy ? "Healthy" : row.status}
                               </em>
                             </td>
                             <td>{row.ports.join(", ") || "—"}</td>
@@ -381,6 +785,15 @@ function Studio() {
                               {row.memory === null
                                 ? "—"
                                 : Math.round(row.memory / 1048576) + " Mo"}
+                            </td>
+                            <td>
+                              <button
+                                type="button"
+                                className="miniBtn"
+                                onClick={() => inspectContainerLogs(row.name)}
+                              >
+                                Logs
+                              </button>
                             </td>
                           </tr>
                         ))}
@@ -398,6 +811,7 @@ function Studio() {
               )}
             </>
           )}
+
           <article
             className={"terminal" + (terminalOpen ? "" : " is-collapsed")}
           >

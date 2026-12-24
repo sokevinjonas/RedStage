@@ -1,3 +1,8 @@
+pub mod pipeline;
+pub use pipeline::{
+    PipelineOperation, PipelineReport, PipelineSpec, PipelineStep, StepOutcome, execute_pipeline,
+};
+
 use anyhow::{Context, Result, ensure};
 use futures_util::{StreamExt, stream};
 use redstage_core::Project;
