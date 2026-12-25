@@ -39,20 +39,135 @@ pub struct AiDiagnoseRequest {
     pub target_url: Option<String>,
 }
 
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretsUpdateRequest {
+    #[serde(default)]
+    pub gemini_api_key: Option<String>,
+    #[serde(default)]
+    pub gemini_model: Option<String>,
+    #[serde(default)]
+    pub persona_a_token: Option<String>,
+    #[serde(default)]
+    pub persona_b_token: Option<String>,
+    #[serde(default)]
+    pub admin_token: Option<String>,
+    #[serde(default)]
+    pub dev_totp_secret: Option<String>,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TestAiRequest {
+    pub provider: String,
+}
+
+async fn load_ai_credentials() -> redstage_ai::AiCredentials {
+    let stored = redstage_store::load_secrets().await;
+    let status = redstage_store::get_secrets_status().await;
+    let api_key = redstage_store::effective_gemini_api_key(&stored).map(|(k, _)| k);
+    redstage_ai::AiCredentials {
+        gemini_api_key: api_key,
+        gemini_model: Some(stored.gemini_model),
+        cli_authenticated: status.gemini_cli_installed && status.gemini_cli_authenticated,
+    }
+}
+
+fn map_ai_error(err: anyhow::Error) -> (StatusCode, Json<Value>) {
+    let raw = err.to_string();
+    if let Some(rest) = raw.strip_prefix("AUTH_REQUIRED:") {
+        let mut parts = rest.splitn(2, ':');
+        let provider = parts.next().unwrap_or("gemini-cli");
+        let message = parts.next().unwrap_or("Authentification IA requise");
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "code": "AI_AUTH_REQUIRED",
+                "provider": provider,
+                "error": redstage_core::redact_inline(message)
+            })),
+        );
+    }
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(json!({ "error": redstage_core::redact_inline(&raw) })),
+    )
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/secrets/status",
+    responses((status = 200, body = Object))
+)]
+pub async fn secrets_status() -> Json<Value> {
+    Json(json!(redstage_store::get_secrets_status().await))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/secrets",
+    request_body = SecretsUpdateRequest,
+    responses((status = 200, body = Object), (status = 500))
+)]
+pub async fn secrets_update(
+    State(app): State<App>,
+    Json(req): Json<SecretsUpdateRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let patch = redstage_store::SecretsUpdate {
+        gemini_api_key: req.gemini_api_key,
+        gemini_model: req.gemini_model,
+        persona_a_token: req.persona_a_token,
+        persona_b_token: req.persona_b_token,
+        admin_token: req.admin_token,
+        dev_totp_secret: req.dev_totp_secret,
+    };
+    let status = redstage_store::update_secrets(patch).await.map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "Échec d'enregistrement du coffre local (.redstage/secrets.json)." })),
+        )
+    })?;
+    let _ = app
+        .events
+        .send("[SECRETS] Coffre local mis à jour (permissions 0600)".into());
+    Ok(Json(json!(status)))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/secrets/test-ai",
+    request_body = TestAiRequest,
+    responses((status = 200, body = Object), (status = 401), (status = 422))
+)]
+pub async fn secrets_test_ai(
+    State(app): State<App>,
+    Json(req): Json<TestAiRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let creds = load_ai_credentials().await;
+    match redstage_ai::test_provider_connection(&req.provider, &creds).await {
+        Ok(message) => {
+            let _ = app.events.send(format!("[AI-TEST] {message}"));
+            Ok(Json(json!({ "ok": true, "message": message })))
+        }
+        Err(err) => Err(map_ai_error(err)),
+    }
+}
+
 fn default_ai_provider() -> String {
-    "local".into()
+    "gemini-cli".into()
 }
 
 #[utoipa::path(
     post,
     path = "/api/ai/suggest",
     request_body = AiSuggestRequest,
-    responses((status = 200, body = Object), (status = 404), (status = 422))
+    responses((status = 200, body = Object), (status = 401), (status = 404), (status = 422))
 )]
 pub async fn ai_suggest(
     State(app): State<App>,
     Json(req): Json<AiSuggestRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let creds = load_ai_credentials().await;
     let Some((name, root)) = resolve_root(&app, req.stack.as_deref(), None).await else {
         return Err((
             StatusCode::NOT_FOUND,
@@ -73,14 +188,10 @@ pub async fn ai_suggest(
                 Json(json!({ "error": "Échec lecture projet" })),
             )
         })?;
-    let suggestions = redstage_ai::suggest_missions(&app.project, &name, &brain, &req.provider)
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(json!({ "error": redstage_core::redact_inline(&e.to_string()) })),
-            )
-        })?;
+    let suggestions =
+        redstage_ai::suggest_missions(&app.project, &name, &brain, &req.provider, &creds)
+            .await
+            .map_err(map_ai_error)?;
     let _ = app.events.send(format!(
         "[AI-DIRECTOR] {} suggestions générées pour {} ({})",
         suggestions.len(),
@@ -98,16 +209,17 @@ pub async fn ai_suggest(
     post,
     path = "/api/ai/compile",
     request_body = AiCompileRequest,
-    responses((status = 200, body = Object), (status = 404), (status = 422))
+    responses((status = 200, body = Object), (status = 401), (status = 404), (status = 422))
 )]
 pub async fn ai_compile(
     State(app): State<App>,
     Json(req): Json<AiCompileRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let creds = load_ai_credentials().await;
     let Some((name, root)) = resolve_root(&app, req.stack.as_deref(), None).await else {
         return Err((
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "Projet introuvable pour compiler la mission." })),
+            Json(json!({ "error": "Projet introuvable pour générer le plan." })),
         ));
     };
     let brain = tokio::task::spawn_blocking(move || redstage_brain::scan(&root))
@@ -124,15 +236,16 @@ pub async fn ai_compile(
                 Json(json!({ "error": "Échec lecture projet" })),
             )
         })?;
-    let mission =
-        redstage_ai::compile_mission(&app.project, &name, &brain, &req.provider, &req.prompt)
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    Json(json!({ "error": redstage_core::redact_inline(&e.to_string()) })),
-                )
-            })?;
+    let mission = redstage_ai::compile_mission(
+        &app.project,
+        &name,
+        &brain,
+        &req.provider,
+        &req.prompt,
+        &creds,
+    )
+    .await
+    .map_err(map_ai_error)?;
     let _ = app.events.send(format!(
         "[AI-PLAN] {} ({})",
         mission.summary, mission.provider
@@ -144,26 +257,23 @@ pub async fn ai_compile(
     post,
     path = "/api/ai/diagnose",
     request_body = AiDiagnoseRequest,
-    responses((status = 200, body = Object), (status = 422))
+    responses((status = 200, body = Object), (status = 401), (status = 422))
 )]
 pub async fn ai_diagnose(
     State(app): State<App>,
     Json(req): Json<AiDiagnoseRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let creds = load_ai_credentials().await;
     let diag = redstage_ai::diagnose_issue(
         &app.project,
         &req.provider,
         &req.error_text,
         &req.docker_logs,
         req.target_url.as_deref(),
+        &creds,
     )
     .await
-    .map_err(|e| {
-        (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({ "error": redstage_core::redact_inline(&e.to_string()) })),
-        )
-    })?;
+    .map_err(map_ai_error)?;
     let _ = app.events.send(format!(
         "[AI-DIAG] Sévérité {} · {}",
         diag.severity, diag.root_cause
@@ -194,8 +304,24 @@ pub async fn plan(
 )]
 pub async fn pentest_run(
     State(app): State<App>,
-    Json(target): Json<redstage_pentest::LivePentestTarget>,
+    Json(mut target): Json<redstage_pentest::LivePentestTarget>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    // Reuse Persona A / B tokens from the local Secrets Vault when left empty in the form.
+    let stored = redstage_store::load_secrets().await;
+    if target
+        .persona_a_token
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        target.persona_a_token = stored.persona_a_token;
+    }
+    if target
+        .persona_b_token
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        target.persona_b_token = stored.persona_b_token;
+    }
     match redstage_pentest::run_live_audit(&target, Some(app.events.clone())).await {
         Ok(report) => {
             *app.last_pentest.lock().await = Some(report.clone());

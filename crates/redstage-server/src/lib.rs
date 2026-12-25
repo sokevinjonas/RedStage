@@ -572,14 +572,25 @@ async fn events(State(app): State<App>, ws: WebSocketUpgrade) -> Response {
     })
 }
 
+fn studio_port() -> u16 {
+    std::env::var("REDSTAGE_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .filter(|p| *p >= 1024)
+        .unwrap_or(4100)
+}
+
 async fn local(req: Request, next: Next) -> Response {
+    let port = studio_port();
+    let allowed_ip = format!("127.0.0.1:{port}");
+    let allowed_name = format!("localhost:{port}");
     let host = req
         .headers()
         .get("host")
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
     let origin = req.headers().get("origin");
-    if !matches!(host, "127.0.0.1:4100" | "localhost:4100")
+    if (host != allowed_ip && host != allowed_name)
         || (origin.is_some() || req.method() == "POST" || req.uri().path().starts_with("/ws/"))
             && origin.and_then(|h| h.to_str().ok()) != Some(format!("http://{host}").as_str())
     {
@@ -608,6 +619,9 @@ async fn local(req: Request, next: Next) -> Response {
         studio::ai_suggest,
         studio::ai_compile,
         studio::ai_diagnose,
+        studio::secrets_status,
+        studio::secrets_update,
+        studio::secrets_test_ai,
         studio::audit,
         studio::pentest_run,
         studio::pentest_export,
@@ -621,13 +635,17 @@ async fn local(req: Request, next: Next) -> Response {
         studio::AiSuggestRequest,
         studio::AiCompileRequest,
         studio::AiDiagnoseRequest,
+        studio::SecretsUpdateRequest,
+        studio::TestAiRequest,
         studio::Mission
     ))
 )]
 struct Api;
 
 pub async fn serve(config: Project) -> anyhow::Result<()> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:4100").await?;
+    let port = studio_port();
+    let addr = format!("127.0.0.1:{port}");
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
     redstage_store::recover_runs().await?;
     let app = App {
         stage: Default::default(),
@@ -653,6 +671,9 @@ pub async fn serve(config: Project) -> anyhow::Result<()> {
         .route("/api/ai/suggest", post(studio::ai_suggest))
         .route("/api/ai/compile", post(studio::ai_compile))
         .route("/api/ai/diagnose", post(studio::ai_diagnose))
+        .route("/api/secrets", post(studio::secrets_update))
+        .route("/api/secrets/status", get(studio::secrets_status))
+        .route("/api/secrets/test-ai", post(studio::secrets_test_ai))
         .route("/api/audit/{format}", get(studio::audit))
         .route("/api/pentest/run", post(studio::pentest_run))
         .route("/api/pentest/export/{format}", get(studio::pentest_export))
@@ -676,7 +697,7 @@ pub async fn serve(config: Project) -> anyhow::Result<()> {
         .fallback_service(ServeDir::new("web/dist"))
         .layer(middleware::from_fn(local))
         .with_state(app);
-    println!("RedStage http://127.0.0.1:4100");
+    println!("RedStage http://{addr}");
     axum::serve(listener, router).await?;
     Ok(())
 }

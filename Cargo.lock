@@ -1421,6 +1421,7 @@ dependencies = [
  "anyhow",
  "redstage-core",
  "rusqlite",
+ "serde",
  "serde_json",
  "tokio",
 ]

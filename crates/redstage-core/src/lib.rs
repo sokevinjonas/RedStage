@@ -113,12 +113,23 @@ pub fn redact(record: &str) -> String {
     }
 }
 
+// Strip terminal ANSI escape sequences (e.g. NestJS color logs \x1b[32m).
+pub fn strip_ansi(text: &str) -> String {
+    static ANSI: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]").ok());
+    match &*ANSI {
+        Some(re) => re.replace_all(text, "").into_owned(),
+        None => text.to_string(),
+    }
+}
+
 // Mask secret values inline while preserving surrounding non-sensitive documentation or JSON structure.
 pub fn redact_inline(text: &str) -> String {
     static PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         [
             r"(?i)(bearer\s+)[a-z0-9._\-+/=]+",
             r"(?i)((?:api[_-]?key|secret|token|password|passwd|pinhash|twofasecret|authorization|cookie)\s*[:=]\s*)([^\s,;'\x22}]+)",
+            r"(?i)(otp[^\n:]{0,60}:\s*)([0-9]{4,10})",
             r"eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]+",
             r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}",
             r"://[^/\s:@]+:[^/\s@]+@",
@@ -127,10 +138,10 @@ pub fn redact_inline(text: &str) -> String {
         .filter_map(|pat| Regex::new(pat).ok())
         .collect()
     });
-    let mut out = text.to_string();
+    let mut out = strip_ansi(text);
     for (idx, re) in PATTERNS.iter().enumerate() {
         out = match idx {
-            0 | 1 => re.replace_all(&out, "${1}***REDACTED***").into_owned(),
+            0..=2 => re.replace_all(&out, "${1}***REDACTED***").into_owned(),
             _ => re.replace_all(&out, "***REDACTED***").into_owned(),
         };
     }
@@ -173,9 +184,11 @@ mod tests {
             assert!(!redact(s).contains("fake"))
         }
         assert_eq!(redact("HTTP 500"), "HTTP 500");
-        let inline = redact_inline("Docs ok, mail=alice@test.dev, token=supersecret123");
-        assert!(inline.contains("Docs ok"));
+        let inline =
+            redact_inline("\x1b[32mOTP pour alice@test.dev: 69648196\x1b[39m token=supersecret123");
+        assert!(!inline.contains("\x1b[32m"));
         assert!(!inline.contains("alice@test.dev"));
+        assert!(!inline.contains("69648196"));
         assert!(!inline.contains("supersecret123"));
     }
 

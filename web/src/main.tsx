@@ -1,6 +1,7 @@
 import { Results } from "./Results";
 import { Stage } from "./Stage";
 import { Audit } from "./Audit";
+import { Secrets } from "./Secrets";
 import {
   PipelineBuilder,
   PipelineSpec,
@@ -16,6 +17,7 @@ import {
   Database,
   FileText,
   FolderPlus,
+  KeyRound,
   LockKeyhole,
   Play,
   RefreshCw,
@@ -428,6 +430,13 @@ function Studio() {
           <ShieldCheck />
           Audit défensif
         </button>
+        <button
+          aria-pressed={screen === "secrets"}
+          onClick={() => openScreen("secrets")}
+        >
+          <KeyRound />
+          Secrets & Clés
+        </button>
         <footer>
           <LockKeyhole /> Scope Guard <br /> Boucle locale ·{" "}
           {project?.maxRps ?? 60} req/s
@@ -440,14 +449,16 @@ function Studio() {
               ? "AI Stage · Simulation multi-bots"
               : screen === "audit"
                 ? "Audit défensif et rapports"
-                : pipeline
-                  ? "Orchestrateur API, Race & CLI"
-                  : "Connexion Docker & Projet"}
+                : screen === "secrets"
+                  ? "Secrets & Clés"
+                  : pipeline
+                    ? "Orchestrateur API, Race & CLI"
+                    : "Connexion Docker & Projet"}
           </h1>
           <a href="/api/docs/" target="_blank">
             API RedStage ↗
           </a>
-          {screen === "audit" || screen === "stage" ? (
+          {screen === "audit" || screen === "stage" || screen === "secrets" ? (
             <em>{stack}</em>
           ) : pipeline ? (
             <button
@@ -488,7 +499,7 @@ function Studio() {
 
         <div
           className={
-            screen === "stage" || screen === "audit"
+            screen === "stage" || screen === "audit" || screen === "secrets"
               ? "workspace"
               : pipeline
                 ? "layout edit"
@@ -501,9 +512,12 @@ function Studio() {
               docker={rows}
               logs={logs}
               running={running}
+              onOpenSecrets={() => openScreen("secrets")}
             />
           ) : screen === "audit" ? (
             <Audit />
+          ) : screen === "secrets" ? (
+            <Secrets />
           ) : (
             <>
               {pipeline ? (

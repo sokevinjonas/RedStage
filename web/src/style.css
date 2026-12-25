@@ -846,8 +846,47 @@ header .headActions {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
 }
+.aiPromptArea {
+  width: 100%;
+  min-height: 98px;
+  resize: vertical;
+  padding: 11px 13px;
+  border: 1px solid #d5dbe4;
+  border-radius: 8px;
+  background: #ffffff;
+  color: #14171d;
+  font: 13.5px/1.5 Inter, sans-serif;
+}
+.aiPromptArea:focus {
+  outline: 2px solid #c81e3a;
+  outline-offset: 1px;
+}
+.secretsGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.modalBackdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(20, 23, 29, 0.72);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  z-index: 100;
+}
+.modalCard {
+  width: 100%;
+  max-width: 560px;
+  background: #ffffff;
+  border: 1px solid #d5dbe4;
+  border-radius: 12px;
+  padding: 20px;
+}
 @media (max-width: 960px) {
-  .aiPhasesGrid {
+  .aiPhasesGrid,
+  .secretsGrid {
     grid-template-columns: 1fr;
   }
 }
