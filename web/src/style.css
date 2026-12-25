@@ -770,7 +770,8 @@ header .headActions {
 .liveStageGrid {
   display: grid;
   gap: 14px;
-  grid-template-columns: 1.35fr 0.95fr;
+  grid-template-columns: minmax(0, 1.55fr) minmax(300px, 0.9fr);
+  align-items: stretch;
 }
 .clickableStage {
   cursor: crosshair;
@@ -855,8 +856,8 @@ header .headActions {
 }
 .aiPhasesGrid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
 }
 .aiPromptArea {
   width: 100%;
@@ -981,6 +982,493 @@ header .headActions {
   background: #fdf2f4;
   border-color: #f5c2cb;
   color: #c81e3a;
+}
+
+/* Keep-Alive panes: preserve all mounted state seamlessly */
+.keepAlivePane {
+  display: contents;
+}
+.keepAlivePane[hidden] {
+  display: none !important;
+}
+
+/* Redesigned AI Stage — Command Deck & Blueprint (100% flat) */
+.stageDeck {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px 20px;
+}
+.deckHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.deckTitleGroup {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.engineChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px;
+  border-radius: 99px;
+  border: 1px solid #e2e6ed;
+  background: #f8f9fb;
+  color: #374151;
+  font-size: 12px;
+  font-weight: 600;
+}
+.statusDot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #9ca3af;
+  flex-shrink: 0;
+}
+.statusDot.is-ok {
+  background: #0f766e;
+}
+.statusDot.is-err {
+  background: #c81e3a;
+}
+.deckFooter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.suggestionPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 10px;
+  border: 1px solid #d5dbe4;
+  border-radius: 8px;
+  background: #f8f9fb;
+  color: #14171d;
+  font-size: 12px;
+  font-weight: 600;
+}
+.pillCat {
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: #e9edf3;
+  color: #374151;
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+.stageNotice {
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid #d5dbe4;
+  background: #f8f9fb;
+  color: #14171d;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.blueprintCard {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  border: 1px solid #d5dbe4;
+  background: #f8f9fb;
+}
+.blueprintHeader {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.blueprintSummary {
+  flex: 1 1 380px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.blueprintSummary strong {
+  font-size: 14px;
+  line-height: 1.45;
+  color: #14171d;
+}
+.blueprintMeta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.metaTag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 99px;
+  border: 1px solid #d5dbe4;
+  background: #ffffff;
+  color: #4b5563;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.blueprintActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.darkBtn {
+  background: #14171d;
+  color: #ffffff;
+  border: 1px solid #14171d;
+}
+.phaseTile {
+  margin: 0;
+  padding: 12px 13px;
+  border: 1px solid #e2e6ed;
+  border-radius: 8px;
+  background: #ffffff;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.phaseHead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.phaseStepNum {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: #14171d;
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11.5px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.phaseTile p {
+  margin: 0;
+  color: #4b5563;
+  line-height: 1.45;
+}
+
+/* Broadcast Monitor Card (100% flat dark bezel) */
+.monitorCard {
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.monitorBezel {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  background: #14171d;
+  color: #f5f6f8;
+  border-bottom: 1px solid #262d3a;
+}
+.bezelLeft,
+.bezelRight {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.monitorBezel h2 {
+  font-size: 13.5px;
+  color: #f5f6f8;
+}
+.liveLed {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #4b5563;
+  flex-shrink: 0;
+}
+.liveLed.is-on {
+  background: #10b981;
+  animation: rs-pulse 1.8s ease-in-out infinite;
+}
+.actorTabs {
+  display: inline-flex;
+  gap: 4px;
+  margin-left: 2px;
+}
+.bezelTab,
+.bezelBtn {
+  padding: 5px 8px;
+  font-size: 11.5px;
+  border-radius: 6px;
+  background: #222731;
+  color: #d4dae4;
+  border: 1px solid #343c49;
+}
+.bezelTab[aria-pressed="true"] {
+  background: #ffffff;
+  color: #14171d;
+  border-color: #ffffff;
+}
+.bezelBtn.is-accent {
+  background: #c81e3a;
+  color: #ffffff;
+  border-color: #c81e3a;
+}
+.bezelBtn.is-ok {
+  background: #0f766e;
+  color: #ffffff;
+  border-color: #0f766e;
+}
+.monitorStrip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  background: #f8f9fb;
+  border-bottom: 1px solid #e2e6ed;
+}
+.monitorStrip .miniBtn {
+  padding: 5px 8px;
+  font-size: 11.5px;
+}
+.stripInlineField {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin: 0;
+  font-size: 11.5px;
+  color: #374151;
+}
+.stripInlineField input {
+  width: 46px;
+  padding: 4px 6px;
+  font-size: 12px;
+}
+.stripCheck {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #14171d;
+  white-space: nowrap;
+}
+.stripCheck input {
+  width: auto;
+  margin: 0;
+}
+.monitorDrawer {
+  padding: 12px 14px;
+  background: #ffffff;
+  border-bottom: 1px solid #e2e6ed;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.monitorCard .stageUrlBar {
+  border-radius: 0;
+  border: 0;
+  border-bottom: 1px solid #e2e6ed;
+  padding: 7px 14px;
+}
+.monitorCard .autopilotBanner {
+  border-radius: 0;
+  border: 0;
+  border-bottom: 1px solid #a7f3d0;
+}
+.monitorCard .stageFrameWrap {
+  border: 0;
+  border-radius: 0;
+  min-height: 410px;
+}
+.stageEmpty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 8px;
+  padding: 40px 24px;
+  max-width: 440px;
+  color: #cbd5e1;
+}
+.stageEmpty strong {
+  color: #ffffff;
+  font-size: 14px;
+}
+.stageEmpty p {
+  margin: 0;
+  color: #94a3b8;
+  line-height: 1.55;
+}
+.emptyIcon {
+  width: 34px;
+  height: 34px;
+  color: #64748b;
+}
+.monitorFooter {
+  padding: 10px 14px;
+  background: #ffffff;
+  border-top: 1px solid #e2e6ed;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.screenFullscreen.monitorCard {
+  padding: 0;
+}
+.screenFullscreen .monitorFooter {
+  background: #14171d;
+  border-top-color: #262d3a;
+}
+
+/* Uncharted-style Bottom-Right Floating Activity HUD (100% flat) */
+.activityHud {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 88;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px 10px 11px;
+  min-width: 245px;
+  max-width: 340px;
+  background: #14171d;
+  color: #f5f6f8;
+  border: 1px solid #2e3645;
+  border-radius: 10px;
+  box-shadow: 0 8px 24px rgba(15, 17, 21, 0.28);
+  text-align: left;
+  cursor: pointer;
+}
+.activityHud:hover {
+  filter: none;
+  border-color: #c81e3a;
+}
+.hudEmblem {
+  width: 34px;
+  height: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.hudSvg {
+  width: 34px;
+  height: 34px;
+}
+.hudRingOuter {
+  transform-origin: 18px 18px;
+  animation: rs-spin 2.2s linear infinite;
+}
+.hudRingInner {
+  transform-origin: 18px 18px;
+  animation: rs-spin-rev 3.4s linear infinite;
+}
+.hudBody {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.hudTopRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.hudTitle {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #ffffff;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hudTimer {
+  margin-inline-start: auto;
+  font: 600 11px monospace;
+  color: #67e8d0;
+  flex-shrink: 0;
+}
+.hudExtra {
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: #c81e3a;
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 700;
+}
+.hudDetail {
+  font-size: 11.5px;
+  color: #abb6c7;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hudBarTrack {
+  display: block;
+  width: 100%;
+  height: 3px;
+  margin-top: 3px;
+  background: #262d3a;
+  border-radius: 99px;
+  overflow: hidden;
+}
+.hudBarFill {
+  display: block;
+  height: 100%;
+  background: #c81e3a;
+  border-radius: 99px;
+  transition: width 0.25s ease;
+}
+
+@keyframes rs-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes rs-spin-rev {
+  from {
+    transform: rotate(360deg);
+  }
+  to {
+    transform: rotate(0deg);
+  }
+}
+@keyframes rs-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.4;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .hudRingOuter,
+  .hudRingInner,
+  .liveLed.is-on {
+    animation: none;
+  }
 }
 .modalBackdrop {
   position: fixed;

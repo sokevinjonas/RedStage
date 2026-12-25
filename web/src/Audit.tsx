@@ -10,6 +10,8 @@ import {
   Zap,
 } from "lucide-react";
 
+import type { TaskReporter } from "./activity";
+
 type Finding = {
   id: string;
   suite: string;
@@ -68,7 +70,13 @@ const SEV_LABELS: Record<string, string> = {
   info: "INFO",
 };
 
-export function Audit({ stack }: { stack: string }) {
+export function Audit({
+  stack,
+  onTaskChange,
+}: {
+  stack: string;
+  onTaskChange?: TaskReporter;
+}) {
   const [mode, setMode] = useState<"active" | "offline">("active");
 
   // Active pentest target form (pre-filled for local Ligeo stack, editable for any local project)
@@ -123,6 +131,13 @@ export function Audit({ stack }: { stack: string }) {
     if (onlySuite) setRetesting(true);
     else setLoading(true);
     setError("");
+    onTaskChange?.("audit-live", {
+      screen: "audit",
+      title: onlySuite
+        ? `Re-test suite ${onlySuite}`
+        : "Audit défensif · 6 suites",
+      detail: name || stack,
+    });
     try {
       const response = await fetch(
         "/api/pentest/run?stack=" + encodeURIComponent(stack),
@@ -177,6 +192,7 @@ export function Audit({ stack }: { stack: string }) {
     } finally {
       setLoading(false);
       setRetesting(false);
+      onTaskChange?.("audit-live", null);
     }
   }
 

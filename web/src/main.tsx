@@ -3,11 +3,17 @@ import { Stage } from "./Stage";
 import { Audit } from "./Audit";
 import { Secrets } from "./Secrets";
 import {
+  ActivityHud,
+  ActivityTask,
+  ScreenKey,
+  TaskReporter,
+} from "./activity";
+import {
   PipelineBuilder,
   PipelineSpec,
   ligeoDefaultPreset,
 } from "./PipelineStudio";
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   Boxes,
@@ -136,6 +142,27 @@ function Studio() {
   const [busy, setBusy] = useState(false);
   const [dockerBusy, setDockerBusy] = useState("");
   const [terminalOpen, setTerminalOpen] = useState(true);
+  const [tasks, setTasks] = useState<Record<string, ActivityTask>>({});
+
+  const reportTask: TaskReporter = useCallback((id, incoming) => {
+    setTasks((prev) => {
+      if (!incoming) {
+        if (!(id in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[id];
+        return copy;
+      }
+      const existing = prev[id];
+      return {
+        ...prev,
+        [id]: {
+          id,
+          ...incoming,
+          startedAt: existing?.startedAt ?? Date.now(),
+        },
+      };
+    });
+  }, []);
 
   // Connect custom project modal/form state
   const [showConnect, setShowConnect] = useState(false);
@@ -222,18 +249,59 @@ function Studio() {
       log("Terminal connecté · surveillance Docker active");
     };
     ws.onmessage = (event) => {
-      if (event.data.startsWith("run.")) {
-        const active = event.data.startsWith("run.started");
+      const msg = String(event.data || "");
+      if (msg.startsWith("run.")) {
+        const active = msg.startsWith("run.started");
         setRunning(active);
+        if (active) {
+          const originScreen: ScreenKey =
+            currentScreen.current === "stage" ? "stage" : "pipeline";
+          reportTask("pipeline", {
+            screen: originScreen,
+            title: "Exécution API / Swarm",
+            detail: "Initialisation du pipeline…",
+          });
+        } else if (
+          msg.startsWith("run.summary") ||
+          msg.startsWith("run.cancelled") ||
+          msg.startsWith("run.error")
+        ) {
+          reportTask("pipeline", null);
+        }
         if (
           active ||
-          event.data.startsWith("run.summary") ||
-          event.data.startsWith("run.cancelled")
+          msg.startsWith("run.summary") ||
+          msg.startsWith("run.cancelled")
         )
           setTerminalOpen(active || currentScreen.current !== "pipeline");
         refreshRuns((n) => n + 1);
+      } else if (msg.startsWith("[BOT-WAVE]")) {
+        const m = msg.match(/\[BOT-WAVE\]\s+(\d+)\/(\d+)\s+·\s+(.+)/);
+        if (m) {
+          const done = Number(m[1]);
+          const total = Number(m[2]) || 1;
+          reportTask("pipeline", {
+            screen: currentScreen.current === "pipeline" ? "pipeline" : "stage",
+            title: `Bot-Wave · ${done}/${total}`,
+            detail: m[3],
+            progress: (done / total) * 100,
+          });
+        } else if (msg.includes("démarrage")) {
+          reportTask("pipeline", {
+            screen: currentScreen.current === "pipeline" ? "pipeline" : "stage",
+            title: "Bot-Wave en cours",
+            detail: msg.replace("[BOT-WAVE] ", "").slice(0, 72),
+            progress: 2,
+          });
+        }
+      } else if (msg.startsWith("[SWARM]") || msg.startsWith("[RACE]")) {
+        reportTask("pipeline", {
+          screen: currentScreen.current === "pipeline" ? "pipeline" : "stage",
+          title: msg.startsWith("[RACE]") ? "Race synchronisée" : "Swarm Virtual Bots",
+          detail: msg.replace(/^\[(SWARM|RACE)\]\s*/, "").slice(0, 72),
+        });
       }
-      log(event.data);
+      log(msg);
     };
     ws.onclose = () => {
       setConnected(false);
@@ -509,19 +577,25 @@ function Studio() {
                 : "layout"
           }
         >
-          {screen === "stage" ? (
+          {/* Keep-Alive panes: switching menus NEVER loses prompts, plans, live Playwright sessions or running tasks */}
+          <div className="keepAlivePane" hidden={screen !== "stage"}>
             <Stage
               stack={stack}
               docker={rows}
               logs={logs}
               running={running}
               onOpenSecrets={() => openScreen("secrets")}
+              onTaskChange={reportTask}
             />
-          ) : screen === "audit" ? (
-            <Audit stack={stack} />
-          ) : screen === "secrets" ? (
-            <Secrets stack={stack} />
-          ) : (
+          </div>
+          <div className="keepAlivePane" hidden={screen !== "audit"}>
+            <Audit stack={stack} onTaskChange={reportTask} />
+          </div>
+          <div className="keepAlivePane" hidden={screen !== "secrets"}>
+            <Secrets stack={stack} onTaskChange={reportTask} />
+          </div>
+
+          {(screen === "docker" || screen === "pipeline") && (
             <>
               {pipeline ? (
                 <article className="side">
@@ -887,6 +961,10 @@ function Studio() {
           </article>
         </div>
       </main>
+      <ActivityHud
+        tasks={Object.values(tasks)}
+        onSelectScreen={(s) => openScreen(s)}
+      />
     </div>
   );
 }

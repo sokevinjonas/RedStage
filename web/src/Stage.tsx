@@ -6,13 +6,14 @@ import {
   Copy,
   Disc,
   Download,
-  Globe,
   KeyRound,
   Maximize2,
   Minimize2,
   Monitor,
   Play,
   RefreshCw,
+  RotateCcw,
+  SlidersHorizontal,
   Smartphone,
   Sparkles,
   Square,
@@ -20,6 +21,7 @@ import {
   Zap,
 } from "lucide-react";
 import type { SecretsStatus } from "./Secrets";
+import type { TaskReporter } from "./activity";
 
 type Frame = {
   frame: string;
@@ -94,38 +96,75 @@ type AiDiagnosis = {
   checks: string[];
 };
 
+type PersistedStageState = {
+  aiPrompt?: string;
+  aiMission?: CompiledMission;
+  aiSuggestions?: AiSuggestion[];
+  targetUrl?: string;
+  adminUrl?: string;
+  liveHeroes?: number;
+  autoStartAutopilot?: boolean;
+};
+
+function storageKey(stack: string) {
+  return `redstage.stage.v1.${stack || "default"}`;
+}
+
+function readPersisted(stack: string): PersistedStageState {
+  try {
+    const raw = localStorage.getItem(storageKey(stack));
+    if (!raw) return {};
+    return JSON.parse(raw) as PersistedStageState;
+  } catch {
+    return {};
+  }
+}
+
 export function Stage({
   stack,
   docker,
   logs,
   running,
   onOpenSecrets,
+  onTaskChange,
 }: {
   stack: string;
   docker: { name: string; status: string }[];
   logs: string[];
   running: boolean;
   onOpenSecrets: () => void;
+  onTaskChange?: TaskReporter;
 }) {
-  // Real AI Director state — powered 100% by Antigravity CLI (agy · Compte Google / Google One)
+  const initial = readPersisted(stack);
+
+  // Real AI Director state — powered 100% by Antigravity CLI (agy)
   const [secretsStatus, setSecretsStatus] = useState<SecretsStatus>();
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [modalBusy, setModalBusy] = useState(false);
   const [modalError, setModalError] = useState("");
   const [copiedCmd, setCopiedCmd] = useState("");
 
-  const [aiPrompt, setAiPrompt] = useState("");
-  const [aiSuggestions, setAiSuggestions] = useState<AiSuggestion[]>([]);
-  const [aiMission, setAiMission] = useState<CompiledMission>();
+  const [aiPrompt, setAiPrompt] = useState(initial.aiPrompt ?? "");
+  const [aiSuggestions, setAiSuggestions] = useState<AiSuggestion[]>(
+    initial.aiSuggestions ?? [],
+  );
+  const [aiMission, setAiMission] = useState<CompiledMission | undefined>(
+    initial.aiMission,
+  );
   const [aiDiagnosis, setAiDiagnosis] = useState<AiDiagnosis>();
   const [aiBusy, setAiBusy] = useState<"" | "suggest" | "compile" | "diagnose">(
     "",
   );
 
   // Live real-URL Playwright config
-  const [targetUrl, setTargetUrl] = useState("http://127.0.0.1:8090/");
-  const [adminUrl, setAdminUrl] = useState("http://127.0.0.1:5173/");
-  const [liveHeroes, setLiveHeroes] = useState(2);
+  const [targetUrl, setTargetUrl] = useState(
+    initial.targetUrl ?? "http://127.0.0.1:8090/",
+  );
+  const [adminUrl, setAdminUrl] = useState(
+    initial.adminUrl ?? "http://127.0.0.1:5173/",
+  );
+  const [liveHeroes, setLiveHeroes] = useState(initial.liveHeroes ?? 2);
+  const [showSettings, setShowSettings] = useState(false);
   const [navUrl, setNavUrl] = useState(
     "http://127.0.0.1:8090/verify/LIG-2026-TEST",
   );
@@ -141,13 +180,17 @@ export function Stage({
   const [recorded, setRecorded] = useState<RecordedStep[]>([]);
   const [recordedScript, setRecordedScript] = useState("");
   const [recording, setRecording] = useState(false);
-  const [tab, setTab] = useState<"network" | "console" | "recorder">("network");
+  const [tab, setTab] = useState<"network" | "console" | "recorder" | "docker">(
+    "network",
+  );
   const [copiedScript, setCopiedScript] = useState(false);
 
   const [trace, setTrace] = useState("");
   const [message, setMessage] = useState("");
   const [live, setLive] = useState(false);
-  const [autoStartAutopilot, setAutoStartAutopilot] = useState(true);
+  const [autoStartAutopilot, setAutoStartAutopilot] = useState(
+    initial.autoStartAutopilot ?? true,
+  );
   const [autopilot, setAutopilot] = useState<{
     running: boolean;
     step?: number;
@@ -160,6 +203,97 @@ export function Stage({
   const stageCardRef = useRef<HTMLElement | null>(null);
   const autoTriggeredRef = useRef(false);
   const socket = useRef<WebSocket | null>(null);
+  const lastStackRef = useRef(stack);
+
+  // Load persisted state when switching Docker stack
+  useEffect(() => {
+    if (lastStackRef.current === stack) return;
+    lastStackRef.current = stack;
+    const saved = readPersisted(stack);
+    setAiPrompt(saved.aiPrompt ?? "");
+    setAiMission(saved.aiMission);
+    setAiSuggestions(saved.aiSuggestions ?? []);
+    setTargetUrl(saved.targetUrl ?? "http://127.0.0.1:8090/");
+    setAdminUrl(saved.adminUrl ?? "http://127.0.0.1:5173/");
+    setLiveHeroes(saved.liveHeroes ?? 2);
+  }, [stack]);
+
+  // Persist mission state automatically to localStorage per stack
+  useEffect(() => {
+    try {
+      const payload: PersistedStageState = {
+        aiPrompt,
+        aiMission,
+        aiSuggestions,
+        targetUrl,
+        adminUrl,
+        liveHeroes,
+        autoStartAutopilot,
+      };
+      localStorage.setItem(storageKey(stack), JSON.stringify(payload));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [
+    stack,
+    aiPrompt,
+    aiMission,
+    aiSuggestions,
+    targetUrl,
+    adminUrl,
+    liveHeroes,
+    autoStartAutopilot,
+  ]);
+
+  // Sync AI tasks to global bottom-right Uncharted HUD
+  useEffect(() => {
+    if (!aiBusy) {
+      onTaskChange?.("stage-ai", null);
+      return;
+    }
+    const labelMap = {
+      suggest: "Suggestions IA · Analyse projet",
+      compile: "AI Director · Génération du plan",
+      diagnose: "Diagnostic IA en cours",
+    };
+    onTaskChange?.("stage-ai", {
+      screen: "stage",
+      title: labelMap[aiBusy],
+      detail: `${stack} · ${secretsStatus?.agyModel ?? "agy"}`,
+    });
+  }, [aiBusy, stack, secretsStatus?.agyModel, onTaskChange]);
+
+  // Sync Playwright Live / Autopilot state to global HUD
+  useEffect(() => {
+    if (autopilot.running) {
+      const step = autopilot.step ?? 1;
+      const maxSteps = autopilot.maxSteps ?? 12;
+      onTaskChange?.("stage-live", {
+        screen: "stage",
+        title: `Autopilot IA · Étape ${step}/${maxSteps}`,
+        detail: autopilot.status || "Pilotage Playwright en cours",
+        progress: (step / maxSteps) * 100,
+      });
+    } else if (live) {
+      onTaskChange?.("stage-live", {
+        screen: "stage",
+        title: `Playwright Live · ${liveHeroes} acteur(s)`,
+        detail: current?.url || targetUrl,
+      });
+    } else {
+      onTaskChange?.("stage-live", null);
+    }
+  }, [
+    autopilot.running,
+    autopilot.step,
+    autopilot.maxSteps,
+    autopilot.status,
+    live,
+    liveHeroes,
+    current?.url,
+    targetUrl,
+    onTaskChange,
+  ]);
 
   useEffect(() => {
     function onFsChange() {
@@ -235,7 +369,6 @@ export function Stage({
     refreshAiStatus();
   }, []);
 
-  // Auto-detect Google login completion while the modal is open
   useEffect(() => {
     if (!showAuthModal) return;
     const timer = window.setInterval(async () => {
@@ -291,7 +424,7 @@ export function Stage({
     if (!(await ensureAgyReady())) return;
     setAiBusy("suggest");
     setMessage(
-      `Antigravity (agy) analyse ${stack} (schémas & docs) pour proposer 4 scénarios ciblés (~15 s)…`,
+      `Antigravity analyse ${stack} (schémas & docs) pour proposer 4 scénarios ciblés…`,
     );
     try {
       const res = await fetch("/api/ai/suggest", {
@@ -313,7 +446,7 @@ export function Stage({
       const list = data.suggestions ?? [];
       setAiSuggestions(list);
       setMessage(
-        `${list.length} scénarios suggérés pour ${stack} — clique sur une pastille pour pré-remplir le prompt.`,
+        `${list.length} scénarios suggérés — clique sur une pastille pour pré-remplir le prompt.`,
       );
     } catch {
       setMessage("Impossible de joindre l'API IA RedStage.");
@@ -359,13 +492,14 @@ export function Stage({
       const res = await fetch(
         "/api/pipeline/run?stack=" + encodeURIComponent(stack),
         {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(aiMission.suggestedPipeline),
-      });
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(aiMission.suggestedPipeline),
+        },
+      );
       if (res.ok) {
         setMessage(
-          "Étapes API/Swarm lancées (suis la progression dans le terminal en bas ou API & Commandes CLI).",
+          `Simulation lancée (${aiMission.actors} bots) — suis la progression en bas à droite ou dans le terminal.`,
         );
       } else {
         const err = await res.json().catch(() => ({}));
@@ -404,6 +538,13 @@ export function Stage({
     } finally {
       setAiBusy("");
     }
+  }
+
+  function clearMission() {
+    setAiPrompt("");
+    setAiMission(undefined);
+    setAiDiagnosis(undefined);
+    setMessage("");
   }
 
   function sendRaw(payload: string | object) {
@@ -578,7 +719,7 @@ export function Stage({
 
   return (
     <>
-      {/* AI CONNECTION MODAL (Opaque, 100% flat — Antigravity CLI agy) */}
+      {/* AI CONNECTION MODAL (Opaque, 100% flat) */}
       {showAuthModal && (
         <div
           className="modalBackdrop"
@@ -677,18 +818,21 @@ export function Stage({
         </div>
       )}
 
-      {/* TOP CARD: AI DIRECTOR + LIVE TARGET SETUP */}
-      <article className="mission">
-        <div className="aiDirectorBox">
-          <div className="toolbar">
-            <span className="badge badge-race">
-              <Sparkles /> AI Director ({stack})
-            </span>
-            <em className={readyNow ? "" : "errBadge"}>
+      {/* ZONE 1: COMMAND DECK — MISSION COMPOSER & EXECUTABLE BLUEPRINT */}
+      <article className="stageDeck">
+        <div className="deckHead">
+          <div className="deckTitleGroup">
+            <h2>Mission & Scénario IA</h2>
+            <span className="engineChip">
+              <span
+                className={readyNow ? "statusDot is-ok" : "statusDot is-err"}
+              />
               {readyNow
-                ? `Antigravity · Compte Google (${secretsStatus?.agyModel ?? "gemini-helium-low"})`
-                : "Connexion Antigravity (agy) requise"}
-            </em>
+                ? `${secretsStatus?.agyModel ?? "gemini-helium-low"} · ${stack}`
+                : "Antigravity (agy) requis"}
+            </span>
+          </div>
+          <div className="headActions">
             <button
               type="button"
               className="miniBtn"
@@ -696,310 +840,228 @@ export function Stage({
                 readyNow ? onOpenSecrets() : setShowAuthModal(true)
               }
             >
-              <KeyRound /> {readyNow ? "Modèle & Connexion" : "Configurer"}
+              <KeyRound /> {readyNow ? "Modèle" : "Configurer"}
             </button>
             <button
               type="button"
+              className="miniBtn"
               disabled={!!aiBusy}
               onClick={loadAiSuggestions}
-              style={{ marginInlineStart: "auto" }}
             >
               <Sparkles />
               {aiBusy === "suggest"
-                ? "Analyse du projet (~15 s)…"
+                ? "Analyse du projet…"
                 : "Suggestions IA"}
             </button>
+            {(aiPrompt || aiMission) && (
+              <button
+                type="button"
+                className="miniBtn"
+                disabled={!!aiBusy}
+                onClick={clearMission}
+                title="Réinitialiser le prompt et le plan"
+              >
+                <RotateCcw /> Effacer
+              </button>
+            )}
           </div>
+        </div>
 
-          <textarea
-            className="aiPromptArea"
-            aria-label="Décrire le scénario de simulation"
-            rows={4}
-            placeholder={
-              "Décris en français le scénario complet que tu veux simuler...\nExemple : L'admin se connecte au back-office, crée une saison FC Mobile pour dans 4 jours (8 joueurs, mise 5 IGO), ensuite 8 bots joueurs s'inscrivent, on avance au jour J avec Time-Warp, ils jouent jusqu'à la finale puis on vérifie les dotations et la sécurité."
-            }
-            value={aiPrompt}
-            disabled={!!aiBusy}
-            onChange={(e) => setAiPrompt(e.target.value)}
-          />
+        <textarea
+          className="aiPromptArea"
+          aria-label="Décrire le scénario de simulation"
+          rows={3}
+          placeholder={
+            "Décris en français ce que tu veux simuler sur ce projet…\nEx : Je veux 50 nouveaux joueurs avec un profil complet et un avatar au choix, puis un test de charge sur le classement."
+          }
+          value={aiPrompt}
+          disabled={!!aiBusy}
+          onChange={(e) => setAiPrompt(e.target.value)}
+        />
 
-          <div className="toolbar">
-            <small>
-              L’IA Antigravity analyse ton projet ({stack}) sans aucun secret et
-              prépare un plan d’étapes vérifiable avant exécution.
-            </small>
-            <button
-              type="button"
-              className="primary"
-              disabled={!!aiBusy || !aiPrompt.trim()}
-              onClick={() => generateActionPlan()}
-              style={{ marginInlineStart: "auto" }}
-            >
-              <Sparkles />
-              {aiBusy === "compile"
-                ? "Génération en cours (~20 s)…"
-                : "Générer le plan d’actions"}
-            </button>
+        <div className="deckFooter">
+          <small>
+            Sauvegarde automatique locale par projet — tu peux changer de menu
+            pendant une exécution sans rien perdre.
+          </small>
+          <button
+            type="button"
+            className="primary"
+            disabled={!!aiBusy || !aiPrompt.trim()}
+            onClick={() => generateActionPlan()}
+          >
+            <Sparkles />
+            {aiBusy === "compile"
+              ? "Génération du plan…"
+              : "Générer le plan d’actions"}
+          </button>
+        </div>
+
+        {aiSuggestions.length > 0 && (
+          <div className="aiSuggestionsRow">
+            {aiSuggestions.map((s) => (
+              <button
+                key={s.id}
+                type="button"
+                className="suggestionPill"
+                disabled={!!aiBusy}
+                title={s.prompt}
+                onClick={() => {
+                  setAiPrompt(s.prompt);
+                  setMessage(
+                    `Scénario « ${s.title} » chargé — ajuste si besoin puis clique « Générer le plan d’actions ».`,
+                  );
+                }}
+              >
+                <span className="pillCat">{s.category}</span>
+                <span>{s.title}</span>
+              </button>
+            ))}
           </div>
+        )}
 
-          {aiSuggestions.length > 0 && (
-            <div className="aiSuggestionsRow">
-              {aiSuggestions.map((s) => (
+        {message && (
+          <div className="stageNotice" role="status">
+            {message}
+          </div>
+        )}
+
+        {aiMission && (
+          <div className="blueprintCard">
+            <div className="blueprintHeader">
+              <div className="blueprintSummary">
+                <strong>{aiMission.summary}</strong>
+                <div className="blueprintMeta">
+                  <span className="metaTag">{aiMission.actors} bots</span>
+                  <span className="metaTag">
+                    {aiMission.heroes} navigateur(s)
+                  </span>
+                  {aiMission.useTimeWarp && (
+                    <span className="metaTag">
+                      Time-Warp +{aiMission.days}j
+                    </span>
+                  )}
+                  {aiMission.runPentest && (
+                    <span className="metaTag">Audit sécurité inclus</span>
+                  )}
+                  <span className="metaTag">{aiMission.provider}</span>
+                </div>
+              </div>
+
+              <div className="blueprintActions">
+                {Boolean(aiMission.suggestedPipeline) && (
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={running}
+                    onClick={runCompiledPipeline}
+                  >
+                    <Zap />
+                    {running
+                      ? "Simulation en cours…"
+                      : `Lancer la simulation (${aiMission.actors} bots)`}
+                  </button>
+                )}
+                {!live && (
+                  <button
+                    type="button"
+                    className="darkBtn"
+                    disabled={!targetUrl.trim()}
+                    onClick={startLiveReal}
+                  >
+                    <Monitor /> Voir dans Playwright Live
+                  </button>
+                )}
                 <button
-                  key={s.id}
                   type="button"
                   className="miniBtn"
                   disabled={!!aiBusy}
-                  title={s.prompt}
-                  onClick={() => {
-                    setAiPrompt(s.prompt);
-                    setMessage(
-                      `Scénario « ${s.title} » chargé — ajuste le nombre de bots si besoin puis clique sur « Générer le plan d’actions ».`,
-                    );
-                  }}
+                  onClick={runAiDiagnosis}
                 >
-                  {s.title}
+                  {aiBusy === "diagnose" ? "Diagnostic…" : "Diagnostic IA"}
                 </button>
+              </div>
+            </div>
+
+            <div className="aiPhasesGrid">
+              {aiMission.phases.map((ph) => (
+                <section key={ph.index} className="phaseTile">
+                  <div className="phaseHead">
+                    <span className="phaseStepNum">{ph.index}</span>
+                    <strong>{ph.title}</strong>
+                    <span className="badge" style={{ marginInlineStart: "auto" }}>
+                      {ph.kind.toUpperCase()}
+                    </span>
+                  </div>
+                  <p>{ph.detail}</p>
+                  {ph.endpoint && <code>{ph.endpoint}</code>}
+                </section>
               ))}
             </div>
-          )}
+          </div>
+        )}
 
-          {aiMission && (
-            <div className="compiledBox">
-              <div className="dockerHeader" style={{ marginBottom: 8 }}>
-                <div>
-                  <strong>{aiMission.summary}</strong>
-                  <small style={{ display: "block", marginTop: 2 }}>
-                    Généré par : {aiMission.provider} · {aiMission.actors} bots ·{" "}
-                    {aiMission.heroes} héros · Time-Warp :{" "}
-                    {aiMission.useTimeWarp ? `+${aiMission.days}j` : "Non"} ·
-                    Pentest : {aiMission.runPentest ? "Oui" : "Non"}
-                  </small>
-                </div>
-                <div className="headActions">
-                  {Boolean(aiMission.suggestedPipeline) && (
-                    <button
-                      type="button"
-                      className="miniBtn"
-                      onClick={runCompiledPipeline}
-                    >
-                      <Play /> Exécuter étapes API/Swarm
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="miniBtn"
-                    disabled={!!aiBusy}
-                    onClick={runAiDiagnosis}
-                  >
-                    {aiBusy === "diagnose" ? "Diagnostic…" : "Diagnostic IA"}
-                  </button>
-                </div>
-              </div>
-              <div className="aiPhasesGrid">
-                {aiMission.phases.map((ph) => (
-                  <section key={ph.index} className="outcomeCard">
-                    <div className="outcomeTop">
-                      <span className="badge">{ph.kind.toUpperCase()}</span>
-                      <strong>
-                        {ph.index}. {ph.title}
-                      </strong>
-                    </div>
-                    <p style={{ marginTop: 4 }}>{ph.detail}</p>
-                  </section>
-                ))}
-              </div>
+        {aiDiagnosis && (
+          <div className="compiledBox">
+            <div className="outcomeTop">
+              <span className="badge badge-race">
+                DIAGNOSTIC IA · {aiDiagnosis.severity.toUpperCase()}
+              </span>
+              <strong>{aiDiagnosis.rootCause}</strong>
             </div>
-          )}
-
-          {aiDiagnosis && (
-            <section className="fixBox" style={{ marginTop: 8 }}>
-              <strong>
-                Diagnostic IA ({aiDiagnosis.provider} · {aiDiagnosis.severity})
-              </strong>
-              <p style={{ marginTop: 4 }}>{aiDiagnosis.rootCause}</p>
-              <code>Correctif : {aiDiagnosis.suggestedFix}</code>
-            </section>
-          )}
-        </div>
-
-        {/* PLAYWRIGHT LIVE CONFIG */}
-        <div className="pentestForm">
-          <div className="toolbar">
-            <span className="badge">
-              <Globe /> Navigateurs Playwright en direct
-            </span>
-            <button
-              type="button"
-              disabled={live}
-              onClick={() => {
-                setTargetUrl("http://127.0.0.1:8090/");
-                setAdminUrl("http://127.0.0.1:5173/");
-                setNavUrl("http://127.0.0.1:8090/verify/LIG-2026-TEST");
-              }}
-            >
-              <Zap />
-              Preset Ligeo (Landing + Admin)
-            </button>
-            <button
-              type="button"
-              disabled={live}
-              onClick={() => {
-                setTargetUrl("http://127.0.0.1:8080/");
-                setAdminUrl("http://127.0.0.1:5173/");
-              }}
-            >
-              Ligeo App Web (:8080)
-            </button>
-            <label
-              style={{
-                marginTop: 0,
-                display: "flex",
-                alignItems: "center",
-                gap: 6,
-              }}
-            >
-              Acteurs
-              <input
-                type="number"
-                min="1"
-                max="5"
-                value={liveHeroes}
-                disabled={live}
-                style={{ width: 64 }}
-                onChange={(e) => setLiveHeroes(Number(e.target.value) || 1)}
-              />
-            </label>
-            {current?.virtualDays !== undefined && current.virtualDays > 0 && (
-              <em>Horloge +{current.virtualDays} j</em>
-            )}
-            {recording && (
-              <em className="errBadge">
-                ● ENREGISTREMENT ({recorded.length})
-              </em>
-            )}
-            <label
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 6,
-                margin: 0,
-                fontSize: 12,
-                color: "#374151",
-              }}
-            >
-              <input
-                type="checkbox"
-                style={{ width: "auto" }}
-                checked={autoStartAutopilot}
-                onChange={(e) => setAutoStartAutopilot(e.target.checked)}
-              />
-              Autopilot IA auto
-            </label>
-            {live ? (
-              <button
-                type="button"
-                className="primary"
-                style={{ marginInlineStart: "auto" }}
-                onClick={() => sendRaw({ cmd: "stop" })}
-              >
-                <Square />
-                Arrêter Live Stage
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="primary"
-                style={{ marginInlineStart: "auto" }}
-                disabled={!targetUrl.trim() || running}
-                onClick={startLiveReal}
-              >
-                <Play />
-                Lancer Live Stage
-              </button>
-            )}
+            <p style={{ marginTop: 6 }}>{aiDiagnosis.suggestedFix}</p>
+            <div className="assertList">
+              {aiDiagnosis.checks.map((c, idx) => (
+                <small key={idx}>• {c}</small>
+              ))}
+            </div>
           </div>
-
-          <div className="targetGrid">
-            <label>
-              URL Acteurs Joueurs (Mobile 390×844)
-              <input
-                value={targetUrl}
-                disabled={live}
-                onChange={(e) => setTargetUrl(e.target.value)}
-              />
-            </label>
-            <label>
-              URL Acteur 0 · Admin (Desktop 1440×900, optionnel)
-              <input
-                value={adminUrl}
-                disabled={live}
-                onChange={(e) => setAdminUrl(e.target.value)}
-              />
-            </label>
-            <label>
-              Time-Warp DB ({stack}) · Jours à avancer
-              <div className="inlineGrid">
-                <input
-                  type="number"
-                  min="1"
-                  max="30"
-                  value={timewarpDays}
-                  onChange={(e) => setTimewarpDays(Number(e.target.value) || 1)}
-                />
-                <button
-                  type="button"
-                  disabled={timewarpBusy}
-                  onClick={runDbTimeWarp}
-                >
-                  <Clock />
-                  {timewarpBusy ? "Décalage…" : "Time-Warp DB"}
-                </button>
-              </div>
-            </label>
-          </div>
-          {timewarpInfo && <p role="status">{timewarpInfo}</p>}
-        </div>
-        {message && (
-          <p role="status" style={{ marginTop: 8 }}>
-            {message}
-          </p>
         )}
       </article>
 
-      {/* SPLIT LIVE STAGE + SYNCHRONIZED TELEMETRY */}
+      {/* ZONE 2: BROADCAST MONITOR (PLAYWRIGHT LIVE) + TELEMETRY INSPECTOR */}
       <div className="liveStageGrid">
         <article
           ref={stageCardRef}
-          className={isFullscreen ? "screen screenFullscreen" : "screen"}
+          className={
+            isFullscreen ? "monitorCard screenFullscreen" : "monitorCard"
+          }
         >
-          <div className="toolbar">
-            <h2>Playwright Live</h2>
-            {Array.from({ length: liveHeroes }, (_, i) => (
-              <button
-                key={i}
-                type="button"
-                disabled={!live}
-                aria-pressed={current?.actor === i}
-                onClick={() => sendRaw({ cmd: "actor", index: i })}
-              >
-                {i === 0 ? (adminUrl ? "Admin" : "Acteur 0") : "Bot " + i}
-              </button>
-            ))}
-            <div className="headActions" style={{ marginInlineStart: "auto" }}>
+          {/* Dark Flat Monitor Bezel */}
+          <div className="monitorBezel">
+            <div className="bezelLeft">
+              <span className={live ? "liveLed is-on" : "liveLed"} />
+              <h2>Playwright Live</h2>
+              <div className="actorTabs">
+                {Array.from({ length: liveHeroes }, (_, i) => (
+                  <button
+                    key={i}
+                    type="button"
+                    className="bezelTab"
+                    disabled={!live}
+                    aria-pressed={current?.actor === i}
+                    onClick={() => sendRaw({ cmd: "actor", index: i })}
+                  >
+                    {i === 0 ? (adminUrl ? "Admin" : "Acteur 0") : "Bot " + i}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="bezelRight">
               {live &&
                 (autopilot.running ? (
                   <button
                     type="button"
-                    className="miniBtn primary"
+                    className="bezelBtn is-accent"
                     onClick={stopAutopilot}
                   >
-                    <Square /> Arrêter Autopilot
+                    <Square /> Stop Autopilot
                   </button>
                 ) : (
                   <button
                     type="button"
-                    className="miniBtn primary"
+                    className="bezelBtn is-ok"
                     onClick={startAutopilot}
                   >
                     <Sparkles /> Autopilot IA
@@ -1009,19 +1071,21 @@ export function Stage({
                 <>
                   <button
                     type="button"
-                    className="miniBtn"
+                    className="bezelBtn"
                     onClick={() =>
                       sendRaw({ cmd: "viewport", preset: "mobile" })
                     }
+                    title="Vue Mobile 390×844"
                   >
                     <Smartphone /> 390
                   </button>
                   <button
                     type="button"
-                    className="miniBtn"
+                    className="bezelBtn"
                     onClick={() =>
                       sendRaw({ cmd: "viewport", preset: "desktop" })
                     }
+                    title="Vue Desktop 1440×900"
                   >
                     <Monitor /> 1440
                   </button>
@@ -1029,7 +1093,7 @@ export function Stage({
               )}
               <button
                 type="button"
-                className="miniBtn"
+                className="bezelBtn"
                 onClick={toggleFullscreen}
                 title={
                   isFullscreen
@@ -1038,10 +1102,130 @@ export function Stage({
                 }
               >
                 {isFullscreen ? <Minimize2 /> : <Maximize2 />}
-                {isFullscreen ? "Quitter plein écran" : "Plein écran"}
+                {isFullscreen ? "Quitter" : "Plein écran"}
               </button>
+              {live ? (
+                <button
+                  type="button"
+                  className="bezelBtn is-accent"
+                  onClick={() => sendRaw({ cmd: "stop" })}
+                >
+                  <Square /> Arrêter
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="bezelBtn is-accent"
+                  disabled={!targetUrl.trim() || running}
+                  onClick={startLiveReal}
+                >
+                  <Play /> Lancer
+                </button>
+              )}
             </div>
           </div>
+
+          {/* Compact Monitor Config Strip (hidden in fullscreen for maximum viewport) */}
+          {!isFullscreen && (
+            <div className="monitorStrip">
+              <button
+                type="button"
+                className="miniBtn"
+                disabled={live}
+                onClick={() => {
+                  setTargetUrl("http://127.0.0.1:8090/");
+                  setAdminUrl("http://127.0.0.1:5173/");
+                }}
+              >
+                Landing + Admin
+              </button>
+              <button
+                type="button"
+                className="miniBtn"
+                disabled={live}
+                onClick={() => {
+                  setTargetUrl("http://127.0.0.1:8080/");
+                  setAdminUrl("http://127.0.0.1:5173/");
+                }}
+              >
+                App Web (:8080)
+              </button>
+              <label className="stripInlineField">
+                Acteurs
+                <input
+                  type="number"
+                  min="1"
+                  max="5"
+                  value={liveHeroes}
+                  disabled={live}
+                  onChange={(e) => setLiveHeroes(Number(e.target.value) || 1)}
+                />
+              </label>
+              <label className="stripCheck">
+                <input
+                  type="checkbox"
+                  checked={autoStartAutopilot}
+                  onChange={(e) => setAutoStartAutopilot(e.target.checked)}
+                />
+                Autopilot IA auto
+              </label>
+              <button
+                type="button"
+                className="miniBtn"
+                style={{ marginInlineStart: "auto" }}
+                onClick={() => setShowSettings((v) => !v)}
+              >
+                <SlidersHorizontal />
+                {showSettings ? "Masquer réglages" : "URLs & Time-Warp"}
+              </button>
+            </div>
+          )}
+
+          {showSettings && !isFullscreen && (
+            <div className="monitorDrawer">
+              <div className="targetGrid">
+                <label className="stackedLabel">
+                  URL Acteurs Joueurs (Mobile 390×844)
+                  <input
+                    value={targetUrl}
+                    disabled={live}
+                    onChange={(e) => setTargetUrl(e.target.value)}
+                  />
+                </label>
+                <label className="stackedLabel">
+                  URL Acteur 0 · Admin (Desktop 1440×900)
+                  <input
+                    value={adminUrl}
+                    disabled={live}
+                    onChange={(e) => setAdminUrl(e.target.value)}
+                  />
+                </label>
+                <label className="stackedLabel">
+                  Time-Warp DB ({stack}) · Jours
+                  <div className="inlineGrid">
+                    <input
+                      type="number"
+                      min="1"
+                      max="30"
+                      value={timewarpDays}
+                      onChange={(e) =>
+                        setTimewarpDays(Number(e.target.value) || 1)
+                      }
+                    />
+                    <button
+                      type="button"
+                      disabled={timewarpBusy}
+                      onClick={runDbTimeWarp}
+                    >
+                      <Clock />
+                      {timewarpBusy ? "…" : "Time-Warp"}
+                    </button>
+                  </div>
+                </label>
+              </div>
+              {timewarpInfo && <small role="status">{timewarpInfo}</small>}
+            </div>
+          )}
 
           {(autopilot.status || autopilot.error) && (
             <div
@@ -1067,38 +1251,45 @@ export function Stage({
               </code>
               <small>
                 {autopilot.running
-                  ? "Autopilot IA aux commandes (aucune saisie requise)"
-                  : "Autopilot prêt · clic manuel possible si besoin"}
+                  ? "Autopilot IA aux commandes"
+                  : current.virtualDays
+                    ? `Horloge +${current.virtualDays}j`
+                    : "Aperçu temps réel"}
               </small>
             </div>
           )}
 
-          {current ? (
-            <div className="stageFrameWrap">
+          <div className="stageFrameWrap">
+            {current ? (
               <img
                 className="clickableStage"
                 alt="Capture Chromium temps réel"
                 src={"data:image/jpeg;base64," + current.frame}
                 onClick={handleStageClick}
               />
-            </div>
-          ) : (
-            <p>
-              Clique « Lancer Live Stage » pour lancer les navigateurs — avec{" "}
-              <strong>Autopilot IA auto</strong> coché, le bot pilote les écrans
-              tout seul.
-            </p>
-          )}
+            ) : (
+              <div className="stageEmpty">
+                <Monitor className="emptyIcon" />
+                <strong>Moniteur Playwright prêt ({liveHeroes} acteur{liveHeroes > 1 ? "s" : ""})</strong>
+                <p>
+                  Clique sur <strong>Lancer</strong> dans la barre ci-dessus
+                  pour ouvrir tes applications locales ({adminUrl || targetUrl})
+                  en direct. Avec <strong>Autopilot IA auto</strong> activé, le
+                  bot pilote l’interface tout seul.
+                </p>
+              </div>
+            )}
+          </div>
 
           {live && (
-            <div className="liveControls">
-              <div className="toolbar">
+            <div className="monitorFooter">
+              <div className="headActions">
                 <button
                   type="button"
                   className="miniBtn"
                   onClick={() => sendRaw({ cmd: "bot_explore" })}
                 >
-                  <Bot /> Bot Auto-Explore
+                  <Bot /> Auto-Explore
                 </button>
                 <button
                   type="button"
@@ -1116,7 +1307,7 @@ export function Stage({
                     })
                   }
                 >
-                  <Disc /> {recording ? "Stop REC" : "Enregistrer"}
+                  <Disc /> {recording ? `Stop REC (${recorded.length})` : "Enregistrer"}
                 </button>
                 <button
                   type="button"
@@ -1125,7 +1316,17 @@ export function Stage({
                 >
                   <Clock /> +1j Horloge
                 </button>
+                {trace && (
+                  <a
+                    className="exportLink"
+                    download="redstage-trace.zip"
+                    href={"data:application/zip;base64," + trace}
+                  >
+                    <Download /> Trace .zip
+                  </a>
+                )}
               </div>
+
               {!isFullscreen && (
                 <details>
                   <summary>Pilotage manuel (optionnel)</summary>
@@ -1170,18 +1371,9 @@ export function Stage({
               )}
             </div>
           )}
-
-          {trace && (
-            <a
-              className="exportLink"
-              download="redstage-trace.zip"
-              href={"data:application/zip;base64," + trace}
-            >
-              <Download /> Télécharger Trace Playwright (.zip)
-            </a>
-          )}
         </article>
 
+        {/* RIGHT INSPECTOR PANEL (4 clean tabs) */}
         <article className="telemetryPanel">
           <div className="modeSwitch" style={{ marginTop: 0 }}>
             <button
@@ -1203,7 +1395,14 @@ export function Stage({
               aria-pressed={tab === "recorder"}
               onClick={() => setTab("recorder")}
             >
-              Enregistreur ({recorded.length})
+              Script ({recorded.length})
+            </button>
+            <button
+              type="button"
+              aria-pressed={tab === "docker"}
+              onClick={() => setTab("docker")}
+            >
+              Docker ({docker.length})
             </button>
           </div>
 
@@ -1277,45 +1476,44 @@ export function Stage({
                   disabled={!recordedScript}
                   onClick={downloadScript}
                 >
-                  <Download /> Télécharger
+                  <Download /> Télécharger .spec.ts
                 </button>
               </div>
               {recorded.length === 0 ? (
                 <p>
-                  Active « Enregistrer » puis clique dans l’aperçu : RedStage
-                  génère automatiquement le test Playwright.
+                  Clique « Enregistrer » dans le moniteur : toutes les actions
+                  (y compris celles de l’Autopilot IA) génèrent un test
+                  Playwright exportable.
                 </p>
               ) : (
-                <>
-                  {recorded.map((s) => (
-                    <section key={s.index} className="outcomeCard">
-                      <strong>
-                        #{s.index} · {s.action}
-                      </strong>
-                      <code>{s.code}</code>
-                    </section>
-                  ))}
-                  {recordedScript && (
-                    <pre className="previewBox">{recordedScript}</pre>
-                  )}
-                </>
+                recorded.map((st) => (
+                  <section key={st.index} className="outcomeCard">
+                    <strong>
+                      #{st.index} · {st.action}
+                    </strong>
+                    <code>{st.code}</code>
+                  </section>
+                ))
               )}
             </div>
           )}
 
-          <div style={{ marginTop: "auto", paddingTop: 10 }}>
-            <small>
-              Conteneurs {stack} surveillés ({docker.length})
-            </small>
-            {docker.slice(0, 4).map((item) => (
-              <section
-                key={item.name}
-                style={{ marginTop: 6, padding: "6px 8px" }}
-              >
-                {item.name} <code>{item.status}</code>
-              </section>
-            ))}
-          </div>
+          {tab === "docker" && (
+            <div className="telemetryList">
+              {docker.length === 0 ? (
+                <p>Aucun conteneur actif détecté pour {stack}.</p>
+              ) : (
+                docker.map((d) => (
+                  <section key={d.name} className="outcomeCard">
+                    <strong>{d.name}</strong>
+                    <small style={{ display: "block", marginTop: 3 }}>
+                      {d.status}
+                    </small>
+                  </section>
+                ))
+              )}
+            </div>
+          )}
         </article>
       </div>
     </>

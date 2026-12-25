@@ -14,6 +14,8 @@ import {
   UserPlus,
 } from "lucide-react";
 
+import type { TaskReporter } from "./activity";
+
 export type SecretsStatus = {
   agyInstalled: boolean;
   agyAuthenticated: boolean;
@@ -76,7 +78,13 @@ function formatRemaining(secs: number | null): string {
   return `${Math.round(secs / 3600)} h`;
 }
 
-export function Secrets({ stack }: { stack: string }) {
+export function Secrets({
+  stack,
+  onTaskChange,
+}: {
+  stack: string;
+  onTaskChange?: TaskReporter;
+}) {
   const [status, setStatus] = useState<SecretsStatus>();
   const [model, setModel] = useState("gemini-helium-low");
 
@@ -101,6 +109,26 @@ export function Secrets({ stack }: { stack: string }) {
   const [feedback, setFeedback] = useState("");
   const [error, setError] = useState("");
   const [copiedCmd, setCopiedCmd] = useState("");
+
+  useEffect(() => {
+    if (!busy || busy === "refresh") {
+      onTaskChange?.("secrets-op", null);
+      return;
+    }
+    const labels: Record<string, string> = {
+      "test-agy": "Test Antigravity (agy)",
+      "detect-recipe": "Détection Recette Auth IA",
+      provision: "Provisionnement bots SQLite",
+      "save-priv": "Enregistrement profil privilégié",
+      "save-recipe": "Sauvegarde recette Auth",
+      purge: "Purge du pool d'identités",
+    };
+    onTaskChange?.("secrets-op", {
+      screen: "secrets",
+      title: labels[busy] ?? "Vérification / Auto-Auth",
+      detail: stack,
+    });
+  }, [busy, stack, onTaskChange]);
 
   async function refresh() {
     setBusy("refresh");
