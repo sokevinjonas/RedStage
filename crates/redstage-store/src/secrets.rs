@@ -12,14 +12,6 @@ const SECRETS_PATH: &str = ".redstage/secrets.json";
 pub struct StoredSecrets {
     #[serde(default = "default_agy_model")]
     pub agy_model: String,
-    #[serde(default)]
-    pub persona_a_token: Option<String>,
-    #[serde(default)]
-    pub persona_b_token: Option<String>,
-    #[serde(default)]
-    pub admin_token: Option<String>,
-    #[serde(default)]
-    pub dev_totp_secret: Option<String>,
 }
 
 fn default_agy_model() -> String {
@@ -31,15 +23,6 @@ fn default_agy_model() -> String {
 pub struct SecretsUpdate {
     #[serde(default)]
     pub agy_model: Option<String>,
-    /// `Some("")` clears the stored secret; `None` leaves it unchanged.
-    #[serde(default)]
-    pub persona_a_token: Option<String>,
-    #[serde(default)]
-    pub persona_b_token: Option<String>,
-    #[serde(default)]
-    pub admin_token: Option<String>,
-    #[serde(default)]
-    pub dev_totp_secret: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -49,10 +32,6 @@ pub struct SecretsStatus {
     pub agy_authenticated: bool,
     pub agy_path: Option<String>,
     pub agy_model: String,
-    pub persona_a_configured: bool,
-    pub persona_b_configured: bool,
-    pub admin_token_configured: bool,
-    pub dev_totp_configured: bool,
 }
 
 fn find_agy_binary() -> Option<String> {
@@ -95,13 +74,11 @@ pub fn load_secrets_sync() -> StoredSecrets {
     let Ok(raw) = fs::read_to_string(path) else {
         return StoredSecrets {
             agy_model: default_agy_model(),
-            ..Default::default()
         };
     };
     let mut parsed =
         serde_json::from_str::<StoredSecrets>(&raw).unwrap_or_else(|_| StoredSecrets {
             agy_model: default_agy_model(),
-            ..Default::default()
         });
     if parsed.agy_model.trim().is_empty() {
         parsed.agy_model = default_agy_model();
@@ -126,22 +103,6 @@ pub async fn get_secrets_status() -> SecretsStatus {
             agy_authenticated,
             agy_path,
             agy_model: stored.agy_model,
-            persona_a_configured: stored
-                .persona_a_token
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty()),
-            persona_b_configured: stored
-                .persona_b_token
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty()),
-            admin_token_configured: stored
-                .admin_token
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty()),
-            dev_totp_configured: stored
-                .dev_totp_secret
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty()),
         }
     })
     .await
@@ -150,22 +111,7 @@ pub async fn get_secrets_status() -> SecretsStatus {
         agy_authenticated: false,
         agy_path: None,
         agy_model: default_agy_model(),
-        persona_a_configured: false,
-        persona_b_configured: false,
-        admin_token_configured: false,
-        dev_totp_configured: false,
     })
-}
-
-fn apply_opt(slot: &mut Option<String>, incoming: Option<String>) {
-    if let Some(v) = incoming {
-        let trimmed = v.trim();
-        if trimmed.is_empty() {
-            *slot = None;
-        } else {
-            *slot = Some(trimmed.to_string());
-        }
-    }
 }
 
 pub async fn update_secrets(patch: SecretsUpdate) -> Result<SecretsStatus> {
@@ -181,10 +127,6 @@ pub async fn update_secrets(patch: SecretsUpdate) -> Result<SecretsStatus> {
                 current.agy_model = trimmed.to_string();
             }
         }
-        apply_opt(&mut current.persona_a_token, patch.persona_a_token);
-        apply_opt(&mut current.persona_b_token, patch.persona_b_token);
-        apply_opt(&mut current.admin_token, patch.admin_token);
-        apply_opt(&mut current.dev_totp_secret, patch.dev_totp_secret);
 
         let path = Path::new(SECRETS_PATH);
         if let Some(parent) = path.parent() {

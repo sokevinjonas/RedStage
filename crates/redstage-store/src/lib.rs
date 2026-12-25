@@ -1,4 +1,9 @@
+pub mod identities;
 pub mod secrets;
+pub use identities::{
+    delete_identity, get_auth_recipe, get_identity, list_identities, purge_identities,
+    upsert_auth_recipe, upsert_identity,
+};
 pub use secrets::{
     SecretsStatus, SecretsUpdate, StoredSecrets, get_secrets_status, load_secrets, update_secrets,
 };
@@ -12,7 +17,7 @@ fn migrate(db: &mut Connection) -> Result<()> {
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    ensure!(version <= 4, "Base SQLite plus récente que RedStage");
+    ensure!(version <= 5, "Base SQLite plus récente que RedStage");
     if version == 0 {
         tx.execute_batch(include_str!("../001.sql"))?;
     }
@@ -24,6 +29,9 @@ fn migrate(db: &mut Connection) -> Result<()> {
     }
     if version < 4 {
         tx.execute_batch(include_str!("../004.sql"))?;
+    }
+    if version < 5 {
+        tx.execute_batch(include_str!("../005.sql"))?;
     }
     tx.commit()?;
     Ok(())
@@ -46,12 +54,18 @@ pub async fn save_brain(directory: PathBuf, root: PathBuf, summary: String) -> R
     .await?
 }
 
-async fn with_runs<T: Send + 'static>(
+pub(crate) async fn with_runs<T: Send + 'static>(
     action: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
 ) -> Result<T> {
     tokio::task::spawn_blocking(move || {
         std::fs::create_dir_all(".redstage")?;
-        let mut db = Connection::open(".redstage/redstage.db")?;
+        let db_path = std::path::Path::new(".redstage/redstage.db");
+        let mut db = Connection::open(db_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600));
+        }
         migrate(&mut db)?;
         action(&db)
     })
@@ -231,7 +245,7 @@ mod tests {
         for (sql, want) in [
             ("PRAGMA journal_mode", "wal"),
             ("SELECT summary FROM brain", "***REDACTED***"),
-            ("PRAGMA user_version", "4"),
+            ("PRAGMA user_version", "5"),
         ] {
             let value = if sql.contains("user_version") {
                 db.query_row(sql, [], |r| r.get::<_, i64>(0))?.to_string()

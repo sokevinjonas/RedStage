@@ -1,4 +1,6 @@
+pub mod auth;
 pub mod pipeline;
+pub use auth::{decode_jwt_exp, ensure_fresh_identity, execute_auth_flow, generate_totp};
 pub use pipeline::{
     PipelineOperation, PipelineReport, PipelineSpec, PipelineStep, StepOutcome, execute_pipeline,
 };

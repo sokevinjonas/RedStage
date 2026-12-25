@@ -248,6 +248,68 @@ pub async fn tail_logs(container: &str, lines: usize) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// Captures a dev OTP or verification code directly in memory from a local Docker container's logs.
+/// NEVER broadcasts or persists the raw log line or extracted code.
+pub async fn wait_for_dev_otp(
+    container: &str,
+    identifier: &str,
+    pattern: &str,
+    since_unix: i64,
+    timeout_secs: u64,
+) -> Result<String> {
+    ensure!(
+        !container.is_empty()
+            && container
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')),
+        "Nom de conteneur Docker invalide pour capture OTP"
+    );
+    let re = regex::Regex::new(pattern).context("Regex OTP invalide dans la recette Auth")?;
+    let ident_lower = identifier.trim().to_lowercase();
+    let docker = Docker::connect_with_local_defaults()?;
+    let options = LogsOptionsBuilder::default()
+        .stdout(true)
+        .stderr(true)
+        .follow(true)
+        .since(since_unix.max(0) as i32)
+        .build();
+    let mut stream = docker.logs(container, Some(options));
+    let deadline = Duration::from_secs(timeout_secs.clamp(3, 45));
+
+    let found = timeout(deadline, async move {
+        while let Some(chunk) = stream.next().await {
+            let Ok(msg) = chunk else {
+                continue;
+            };
+            let clean = redstage_core::strip_ansi(&msg.to_string());
+            let lower = clean.to_lowercase();
+            if !ident_lower.is_empty() && !lower.contains(&ident_lower) {
+                continue;
+            }
+            if let Some(cap) = re.captures(&clean)
+                && let Some(m) = cap.get(1)
+            {
+                let code = m.as_str().trim().to_string();
+                if !code.is_empty() {
+                    return Some(code);
+                }
+            }
+        }
+        None
+    })
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "Aucun code OTP détecté dans les logs du conteneur `{container}` sous {} s",
+            deadline.as_secs()
+        )
+    })?;
+
+    found.ok_or_else(|| {
+        anyhow::anyhow!("Flux de logs du conteneur `{container}` interrompu avant réception OTP")
+    })
+}
+
 pub async fn watch(name: String, events: tokio::sync::broadcast::Sender<String>) -> Result<()> {
     let docker = Docker::connect_with_local_defaults()?;
     let options = LogsOptionsBuilder::default()

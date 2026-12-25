@@ -337,14 +337,17 @@ function Studio() {
       }
       const response =
         pipelineMode === "universal"
-          ? await fetch("/api/pipeline/run", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                ...spec,
-                rootDir: spec.rootDir || project?.rootDir,
-              }),
-            })
+          ? await fetch(
+              "/api/pipeline/run?stack=" + encodeURIComponent(stack),
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  ...spec,
+                  rootDir: spec.rootDir || project?.rootDir,
+                }),
+              },
+            )
           : await fetch("/api/run", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
@@ -515,9 +518,9 @@ function Studio() {
               onOpenSecrets={() => openScreen("secrets")}
             />
           ) : screen === "audit" ? (
-            <Audit />
+            <Audit stack={stack} />
           ) : screen === "secrets" ? (
-            <Secrets />
+            <Secrets stack={stack} />
           ) : (
             <>
               {pipeline ? (

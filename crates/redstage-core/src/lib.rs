@@ -1,3 +1,6 @@
+pub mod auth;
+pub use auth::{AuthRecipe, AuthStep, IdentityPublic, IdentityRecord, IdentitySession, OtpSource};
+
 use anyhow::{Result, ensure};
 use regex::Regex;
 use serde::{Deserialize, Serialize};

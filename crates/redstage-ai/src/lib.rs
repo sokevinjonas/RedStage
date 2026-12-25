@@ -1,9 +1,9 @@
 use anyhow::{Context, Result, bail, ensure};
 use redstage_brain::ProjectBrain;
-use redstage_core::{Project, redact_inline};
+use redstage_core::{AuthRecipe, Project, Scope, redact_inline};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{process::Stdio, time::Duration};
+use std::{path::Path, process::Stdio, time::Duration};
 
 #[derive(Clone, Default, Debug)]
 pub struct AiCredentials {
@@ -583,6 +583,162 @@ pub async fn diagnose_issue(
             .map(|c| redact_inline(&c))
             .collect(),
     })
+}
+
+/// Extracts a bounded, strictly redacted excerpt of auth-related GraphQL/OpenAPI types from any project root.
+fn extract_auth_schema_hints(root: &Path, brain: &ProjectBrain) -> String {
+    let keywords = [
+        "auth", "login", "otp", "pin", "register", "signup", "token", "refresh", "totp", "session",
+        "password", "profile", "admin",
+    ];
+    let mut hints = String::new();
+    for rel in &brain.files {
+        let lower = rel.to_lowercase();
+        if !(lower.ends_with(".gql") || lower.ends_with(".graphql")) {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(root.join(rel)) else {
+            continue;
+        };
+        let mut capture = false;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("input ") || trimmed.starts_with("type ") {
+                let l = trimmed.to_lowercase();
+                capture = keywords.iter().any(|k| l.contains(k));
+            }
+            if capture {
+                hints.push_str(line);
+                hints.push('\n');
+                if trimmed == "}" {
+                    capture = false;
+                    hints.push('\n');
+                }
+                if hints.len() >= 3200 {
+                    break;
+                }
+            }
+        }
+        if hints.len() >= 3200 {
+            break;
+        }
+    }
+    redact_inline(&hints)
+}
+
+/// Uses Antigravity (`agy`) to infer a 100% universal, executable `AuthRecipe` for ANY connected project.
+pub async fn infer_auth_recipe(
+    project: &Project,
+    workspace_id: &str,
+    root: &Path,
+    brain: &ProjectBrain,
+    running_containers: &[(String, Vec<u16>)],
+    creds: &AiCredentials,
+) -> Result<AuthRecipe> {
+    ensure!(
+        project.cli.allowlist.iter().any(|s| s == "gemini-plan"),
+        "Fournisseur IA désactivé dans l'allowlist"
+    );
+    let keywords = [
+        "auth", "login", "otp", "pin", "register", "signup", "token", "refresh", "totp", "session",
+        "password", "profile", "admin", "verify", "me",
+    ];
+    let auth_gql_ops: Vec<String> = brain
+        .graphql_ops
+        .iter()
+        .filter(|op| {
+            let n = op.name.to_lowercase();
+            keywords.iter().any(|k| n.contains(k))
+        })
+        .take(40)
+        .map(|op| {
+            redact_inline(&format!(
+                "{} {}({}) -> {}",
+                op.kind,
+                op.name,
+                op.args.join(", "),
+                op.return_type
+            ))
+        })
+        .collect();
+    let auth_rest_routes: Vec<String> = brain
+        .openapi_routes
+        .iter()
+        .filter(|r| {
+            let p = format!("{} {}", r.path, r.summary).to_lowercase();
+            keywords.iter().any(|k| p.contains(k))
+        })
+        .take(35)
+        .map(|r| redact_inline(&format!("{} {} ({})", r.method, r.path, r.summary)))
+        .collect();
+    let containers_summary: Vec<String> = running_containers
+        .iter()
+        .map(|(name, ports)| format!("{name} ports={ports:?}"))
+        .collect();
+    let schema_hints = extract_auth_schema_hints(root, brain);
+
+    let ai_prompt = format!(
+        "You are RedStage Auth Architect. Inspect this redacted project metadata and produce ONE universal AuthRecipe JSON object (no markdown fences) that lets automated bots sign up, log in, refresh expired tokens, and optionally authenticate a privileged admin.\n\
+         Workspace: {workspace_id}\n\
+         Running Docker containers: {containers_summary:?}\n\
+         Auth GraphQL operations: {auth_gql_ops:?}\n\
+         Auth OpenAPI routes: {auth_rest_routes:?}\n\
+         Schema input/output hints:\n{schema_hints}\n\n\
+         Return STRICTLY one valid JSON object matching this exact schema:\n\
+         {{\n\
+           \"workspaceId\": \"{workspace_id}\",\n\
+           \"name\": \"short descriptive recipe name\",\n\
+           \"strategy\": \"rest-jwt | cookie-session | graphql-otp-pin | mfa-3fa | oauth2\",\n\
+           \"authHeader\": \"Authorization\",\n\
+           \"authScheme\": \"Bearer\",\n\
+           \"otpSource\": null OR {{\"dockerContainer\":\"<server container name>\",\"regex\":\"(?i)otp[^\\\\n:]{{0,60}}:\\\\s*([0-9]{{4,10}})\",\"timeoutSecs\":15}},\n\
+           \"identifierTemplate\": \"bot-{{{{n}}}}@redstage.local\",\n\
+           \"defaultCredentials\": {{\"pin\":\"2468\"}} OR {{\"password\":\"RedStageDev123!\"}},\n\
+           \"flows\": {{\n\
+             \"signup\": [AuthStep...],\n\
+             \"login\": [AuthStep...],\n\
+             \"refresh\": [AuthStep...],\n\
+             \"privileged_login\": [AuthStep...]\n\
+           }}\n\
+         }}\n\
+         Each AuthStep has exact keys:\n\
+         - name (string)\n\
+         - method (\"POST\"|\"GET\")\n\
+         - url (MUST be http://127.0.0.1:<port>/... using detected localhost ports)\n\
+         - headers (object of string->string, e.g. {{\"Content-Type\":\"application/json\"}})\n\
+         - body (string JSON payload; for GraphQL use valid JSON string like \"{{\\\"query\\\":\\\"mutation ...\\\"}}\"; available template vars: {{{{identifier}}}}, {{{{label}}}}, {{{{cred.password}}}}, {{{{cred.pin}}}}, {{{{cred.totpSecret}}}}, {{{{otp}}}}, {{{{totp}}}}, {{{{session.accessToken}}}}, {{{{session.refreshToken}}}})\n\
+         - waitForOtp (boolean: true on the step that triggers a dev OTP log so RedStage captures {{{{otp}}}} from otpSource)\n\
+         - extract (object mapping destination like \"session.accessToken\", \"session.refreshToken\", \"session.expiresAt\" to JSON pointer like \"/data/verifyOtp/accessToken\" or \"/access_token\" or \"cookie:sid\")\n\
+         - optional (boolean: true for secondary setup steps like setQuickPin/createProfile that might already exist).\n\
+         Return ONLY valid JSON."
+    );
+
+    let raw = invoke_agy_raw(&ai_prompt, creds).await?;
+    let mut recipe: AuthRecipe =
+        serde_json::from_str(&raw).context("Recette Auth JSON générée par Antigravity invalide")?;
+    recipe.workspace_id = workspace_id.to_string();
+    if recipe.name.trim().is_empty() {
+        recipe.name = format!("Recette Auth IA · {workspace_id}");
+    }
+    recipe.source = format!("ai-detected ({})", creds.agy_model);
+
+    // Enforce Scope Guard strictly on every URL emitted by the AI!
+    let scope = Scope::local_only(60);
+    for steps in recipe.flows.values() {
+        for step in steps {
+            scope.check(&step.url).with_context(|| {
+                format!(
+                    "URL hors périmètre local détectée dans la recette IA : {}",
+                    step.url
+                )
+            })?;
+        }
+    }
+    ensure!(
+        !recipe.flows.is_empty(),
+        "La recette Auth générée par Antigravity ne contient aucun flux"
+    );
+    Ok(recipe)
 }
 
 #[cfg(test)]

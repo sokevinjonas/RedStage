@@ -44,14 +44,6 @@ pub struct AiDiagnoseRequest {
 pub struct SecretsUpdateRequest {
     #[serde(default)]
     pub agy_model: Option<String>,
-    #[serde(default)]
-    pub persona_a_token: Option<String>,
-    #[serde(default)]
-    pub persona_b_token: Option<String>,
-    #[serde(default)]
-    pub admin_token: Option<String>,
-    #[serde(default)]
-    pub dev_totp_secret: Option<String>,
 }
 
 #[derive(Deserialize, Default, ToSchema)]
@@ -61,7 +53,7 @@ pub struct TestAiRequest {
     pub provider: String,
 }
 
-async fn load_ai_credentials() -> redstage_ai::AiCredentials {
+pub(crate) async fn load_ai_credentials() -> redstage_ai::AiCredentials {
     let status = redstage_store::get_secrets_status().await;
     redstage_ai::AiCredentials {
         agy_path: status.agy_path,
@@ -70,7 +62,7 @@ async fn load_ai_credentials() -> redstage_ai::AiCredentials {
     }
 }
 
-fn map_ai_error(err: anyhow::Error) -> (StatusCode, Json<Value>) {
+pub(crate) fn map_ai_error(err: anyhow::Error) -> (StatusCode, Json<Value>) {
     let raw = err.to_string();
     if let Some(rest) = raw.strip_prefix("AUTH_REQUIRED:") {
         let mut parts = rest.splitn(2, ':');
@@ -114,10 +106,6 @@ pub async fn secrets_update(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let patch = redstage_store::SecretsUpdate {
         agy_model: req.agy_model,
-        persona_a_token: req.persona_a_token,
-        persona_b_token: req.persona_b_token,
-        admin_token: req.admin_token,
-        dev_totp_secret: req.dev_totp_secret,
     };
     let status = redstage_store::update_secrets(patch).await.map_err(|_| {
         (
@@ -304,28 +292,36 @@ pub async fn plan(
 #[utoipa::path(
     post,
     path = "/api/pentest/run",
+    params(("stack" = Option<String>, Query)),
     request_body = Object,
     responses((status = 200, body = Object), (status = 400))
 )]
 pub async fn pentest_run(
     State(app): State<App>,
+    Query(sel): Query<Selection>,
     Json(mut target): Json<redstage_pentest::LivePentestTarget>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    // Reuse Persona A / B tokens from the local Secrets Vault when left empty in the form.
-    let stored = redstage_store::load_secrets().await;
-    if target
+    // Auto-inject & auto-refresh up to 2 standard identities from the SQLite Identity Pool for BOLA/IDOR.
+    let need_a = target
         .persona_a_token
         .as_deref()
-        .is_none_or(|s| s.trim().is_empty())
-    {
-        target.persona_a_token = stored.persona_a_token;
-    }
-    if target
+        .is_none_or(|s| s.trim().is_empty());
+    let need_b = target
         .persona_b_token
         .as_deref()
-        .is_none_or(|s| s.trim().is_empty())
-    {
-        target.persona_b_token = stored.persona_b_token;
+        .is_none_or(|s| s.trim().is_empty());
+    if need_a || need_b {
+        let ws = sel
+            .stack
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| app.project.project.clone());
+        let (a, b) = identities::resolve_fresh_pair_for_pentest(&ws, &app.events).await;
+        if need_a {
+            target.persona_a_token = a;
+        }
+        if need_b {
+            target.persona_b_token = b;
+        }
     }
     match redstage_pentest::run_live_audit(&target, Some(app.events.clone())).await {
         Ok(report) => {

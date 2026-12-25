@@ -1216,6 +1216,7 @@ dependencies = [
  "bollard",
  "futures-util",
  "redstage-core",
+ "regex",
  "serde",
  "tokio",
 ]
@@ -1272,6 +1273,8 @@ dependencies = [
  "anyhow",
  "futures-util",
  "redstage-core",
+ "redstage-docker",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",

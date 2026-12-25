@@ -68,7 +68,7 @@ const SEV_LABELS: Record<string, string> = {
   info: "INFO",
 };
 
-export function Audit() {
+export function Audit({ stack }: { stack: string }) {
   const [mode, setMode] = useState<"active" | "offline">("active");
 
   // Active pentest target form (pre-filled for local Ligeo stack, editable for any local project)
@@ -124,7 +124,9 @@ export function Audit() {
     else setLoading(true);
     setError("");
     try {
-      const response = await fetch("/api/pentest/run", {
+      const response = await fetch(
+        "/api/pentest/run?stack=" + encodeURIComponent(stack),
+        {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

@@ -10,5 +10,6 @@ anyhow.workspace = true
 bollard.workspace = true
 tokio.workspace = true
 futures-util.workspace = true
+regex.workspace = true
 serde.workspace = true
 redstage-core = {path="../redstage-core"}

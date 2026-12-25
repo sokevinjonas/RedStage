@@ -1,3 +1,4 @@
+mod identities;
 mod studio;
 use axum::{
     Json, Router,
@@ -419,12 +420,14 @@ async fn run(State(app): State<App>, Json(plan): Json<Pipeline>) -> StatusCode {
 #[utoipa::path(
     post,
     path = "/api/pipeline/run",
+    params(("stack" = Option<String>, Query)),
     request_body = Object,
     responses((status = 202, body = Object), (status = 400), (status = 409), (status = 500))
 )]
 async fn run_universal_pipeline(
     State(app): State<App>,
-    Json(spec): Json<PipelineSpec>,
+    Query(sel): Query<Selection>,
+    Json(mut spec): Json<PipelineSpec>,
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
     if spec.steps.is_empty() || spec.steps.len() > 40 {
         return Err((
@@ -432,6 +435,11 @@ async fn run_universal_pipeline(
             Json(json!({ "error": "Le pipeline doit contenir entre 1 et 40 étapes." })),
         ));
     }
+    let ws = sel
+        .stack
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| app.project.project.clone());
+    identities::inject_fresh_pipeline_tokens(&ws, &mut spec, &app.events).await;
     let mut task = app.task.lock().await;
     if task
         .as_ref()
@@ -622,6 +630,13 @@ async fn local(req: Request, next: Next) -> Response {
         studio::secrets_status,
         studio::secrets_update,
         studio::secrets_test_ai,
+        identities::list,
+        identities::upsert,
+        identities::provision,
+        identities::authenticate,
+        identities::purge,
+        identities::detect_recipe,
+        identities::save_recipe,
         studio::audit,
         studio::pentest_run,
         studio::pentest_export,
@@ -637,6 +652,11 @@ async fn local(req: Request, next: Next) -> Response {
         studio::AiDiagnoseRequest,
         studio::SecretsUpdateRequest,
         studio::TestAiRequest,
+        identities::IdentityUpsertRequest,
+        identities::IdentityProvisionRequest,
+        identities::IdentityAuthRequest,
+        identities::IdentityPurgeRequest,
+        identities::DetectAuthRecipeRequest,
         studio::Mission
     ))
 )]
@@ -674,6 +694,13 @@ pub async fn serve(config: Project) -> anyhow::Result<()> {
         .route("/api/secrets", post(studio::secrets_update))
         .route("/api/secrets/status", get(studio::secrets_status))
         .route("/api/secrets/test-ai", post(studio::secrets_test_ai))
+        .route("/api/identities", get(identities::list))
+        .route("/api/identities/upsert", post(identities::upsert))
+        .route("/api/identities/provision", post(identities::provision))
+        .route("/api/identities/auth", post(identities::authenticate))
+        .route("/api/identities/purge", post(identities::purge))
+        .route("/api/auth-recipe/detect", post(identities::detect_recipe))
+        .route("/api/auth-recipe/save", post(identities::save_recipe))
         .route("/api/audit/{format}", get(studio::audit))
         .route("/api/pentest/run", post(studio::pentest_run))
         .route("/api/pentest/export/{format}", get(studio::pentest_export))
