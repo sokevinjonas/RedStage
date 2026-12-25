@@ -118,7 +118,9 @@ export function Stage({
   const [aiSuggestions, setAiSuggestions] = useState<AiSuggestion[]>([]);
   const [aiMission, setAiMission] = useState<CompiledMission>();
   const [aiDiagnosis, setAiDiagnosis] = useState<AiDiagnosis>();
-  const [aiBusy, setAiBusy] = useState(false);
+  const [aiBusy, setAiBusy] = useState<"" | "suggest" | "compile" | "diagnose">(
+    "",
+  );
 
   // Live real-URL Playwright config
   const [targetUrl, setTargetUrl] = useState("http://127.0.0.1:8090/");
@@ -287,8 +289,10 @@ export function Stage({
 
   async function loadAiSuggestions() {
     if (!(await ensureAgyReady())) return;
-    setAiBusy(true);
-    setMessage("");
+    setAiBusy("suggest");
+    setMessage(
+      `Antigravity (agy) analyse ${stack} (schémas & docs) pour proposer 4 scénarios ciblés (~15 s)…`,
+    );
     try {
       const res = await fetch("/api/ai/suggest", {
         method: "POST",
@@ -306,11 +310,15 @@ export function Stage({
         );
         return;
       }
-      setAiSuggestions(data.suggestions ?? []);
+      const list = data.suggestions ?? [];
+      setAiSuggestions(list);
+      setMessage(
+        `${list.length} scénarios suggérés pour ${stack} — clique sur une pastille pour pré-remplir le prompt.`,
+      );
     } catch {
       setMessage("Impossible de joindre l'API IA RedStage.");
     } finally {
-      setAiBusy(false);
+      setAiBusy("");
     }
   }
 
@@ -318,7 +326,7 @@ export function Stage({
     const text = (overridePrompt ?? aiPrompt).trim();
     if (!text) return;
     if (!(await ensureAgyReady())) return;
-    setAiBusy(true);
+    setAiBusy("compile");
     setMessage("");
     try {
       const res = await fetch("/api/ai/compile", {
@@ -341,7 +349,7 @@ export function Stage({
     } catch {
       setMessage("Erreur réseau lors de la génération du plan.");
     } finally {
-      setAiBusy(false);
+      setAiBusy("");
     }
   }
 
@@ -374,7 +382,7 @@ export function Stage({
       consoleLogs[0]?.text ||
       network.find((n) => n.status >= 400 || n.flag !== "OK")?.path ||
       "Analyse santé générale de la session";
-    setAiBusy(true);
+    setAiBusy("diagnose");
     try {
       const res = await fetch("/api/ai/diagnose", {
         method: "POST",
@@ -394,7 +402,7 @@ export function Stage({
       if (res.ok) setAiDiagnosis(data);
       else setMessage(data.error || "Diagnostic IA indisponible.");
     } finally {
-      setAiBusy(false);
+      setAiBusy("");
     }
   }
 
@@ -692,11 +700,14 @@ export function Stage({
             </button>
             <button
               type="button"
-              disabled={aiBusy}
+              disabled={!!aiBusy}
               onClick={loadAiSuggestions}
               style={{ marginInlineStart: "auto" }}
             >
-              <Sparkles /> Suggestions IA
+              <Sparkles />
+              {aiBusy === "suggest"
+                ? "Analyse du projet (~15 s)…"
+                : "Suggestions IA"}
             </button>
           </div>
 
@@ -708,7 +719,7 @@ export function Stage({
               "Décris en français le scénario complet que tu veux simuler...\nExemple : L'admin se connecte au back-office, crée une saison FC Mobile pour dans 4 jours (8 joueurs, mise 5 IGO), ensuite 8 bots joueurs s'inscrivent, on avance au jour J avec Time-Warp, ils jouent jusqu'à la finale puis on vérifie les dotations et la sécurité."
             }
             value={aiPrompt}
-            disabled={aiBusy}
+            disabled={!!aiBusy}
             onChange={(e) => setAiPrompt(e.target.value)}
           />
 
@@ -720,12 +731,12 @@ export function Stage({
             <button
               type="button"
               className="primary"
-              disabled={aiBusy || !aiPrompt.trim()}
+              disabled={!!aiBusy || !aiPrompt.trim()}
               onClick={() => generateActionPlan()}
               style={{ marginInlineStart: "auto" }}
             >
               <Sparkles />
-              {aiBusy
+              {aiBusy === "compile"
                 ? "Génération en cours (~20 s)…"
                 : "Générer le plan d’actions"}
             </button>
@@ -738,10 +749,13 @@ export function Stage({
                   key={s.id}
                   type="button"
                   className="miniBtn"
-                  disabled={aiBusy}
+                  disabled={!!aiBusy}
+                  title={s.prompt}
                   onClick={() => {
                     setAiPrompt(s.prompt);
-                    generateActionPlan(s.prompt);
+                    setMessage(
+                      `Scénario « ${s.title} » chargé — ajuste le nombre de bots si besoin puis clique sur « Générer le plan d’actions ».`,
+                    );
                   }}
                 >
                   {s.title}
@@ -775,10 +789,10 @@ export function Stage({
                   <button
                     type="button"
                     className="miniBtn"
-                    disabled={aiBusy}
+                    disabled={!!aiBusy}
                     onClick={runAiDiagnosis}
                   >
-                    Diagnostic IA
+                    {aiBusy === "diagnose" ? "Diagnostic…" : "Diagnostic IA"}
                   </button>
                 </div>
               </div>

@@ -287,7 +287,17 @@ pub async fn provision(
     let existing = redstage_store::list_identities(ws.clone())
         .await
         .unwrap_or_default();
-    let existing_count = existing.iter().filter(|i| i.role == role).count();
+    let max_num = existing
+        .iter()
+        .filter_map(|i| {
+            i.label
+                .rsplit('_')
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+        })
+        .max()
+        .unwrap_or(0);
+    let existing_count = max_num.max(existing.len());
     let now = now_unix();
     let scope = Scope::local_only(60);
 
@@ -306,7 +316,7 @@ pub async fn provision(
                     .replace("{{label}}", &label)
             })
             .unwrap_or_else(|| format!("{prefix}-{num:03}@redstage.local"));
-        let credentials = recipe
+        let mut credentials = recipe
             .as_ref()
             .map(|r| r.default_credentials.clone())
             .filter(|m| !m.is_empty())
@@ -316,6 +326,9 @@ pub async fn provision(
                     ("pin".into(), "2468".into()),
                 ])
             });
+        credentials
+            .entry("clientIp".into())
+            .or_insert_with(|| redstage_swarm::virtual_ip_for_identifier(&identifier));
 
         let mut record = IdentityRecord {
             id: format!("id-{role}-{now}-{num}"),

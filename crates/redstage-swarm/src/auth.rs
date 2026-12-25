@@ -9,6 +9,28 @@ use std::{
 };
 
 static PICK_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// Deterministic, sticky RFC 5737 / simulation client IP (`198.51.100..254.1..250`) per bot identity.
+/// Lets N bots behave like N distinct real users behind a local reverse proxy while keeping
+/// target rate-limits 100% intact for any single bot that spams from its own sticky IP.
+pub fn virtual_ip_for_identifier(identifier: &str) -> String {
+    let mut hash: u64 = 14695981039346656037;
+    for b in identifier.trim().to_lowercase().as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(1099511628211);
+    }
+    let third = 100 + ((hash >> 8) % 155);
+    let fourth = 1 + (hash % 250);
+    format!("198.51.{third}.{fourth}")
+}
+
+fn is_rate_limit_error(err: &anyhow::Error) -> bool {
+    let lower = err.to_string().to_lowercase();
+    lower.contains("429")
+        || lower.contains("too many requests")
+        || lower.contains("throttl")
+        || lower.contains("rate limit")
+}
 use tokio::sync::broadcast::Sender;
 
 pub fn now_unix() -> i64 {
@@ -300,6 +322,28 @@ async fn run_single_step(
     {
         req = req.header("Cookie", cookie);
     }
+    // Attach each identity's sticky simulated client IP (strictly on localhost Scope Guard targets)
+    // so N bots behave as N distinct real users without weakening target rate limits per IP.
+    let client_ip = identity
+        .credentials
+        .get("clientIp")
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| virtual_ip_for_identifier(&identity.identifier));
+    if !step
+        .headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("x-forwarded-for"))
+    {
+        req = req.header("X-Forwarded-For", &client_ip);
+    }
+    if !step
+        .headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("x-real-ip"))
+    {
+        req = req.header("X-Real-IP", &client_ip);
+    }
     for (k, v) in &step.headers {
         let rendered = render_template(v, identity, vars, totp.as_deref());
         check_unresolved_templates(&rendered, &identity.label, &step.name)?;
@@ -588,6 +632,10 @@ pub async fn ensure_fresh_identity(
         match execute_auth_flow(recipe, identity, flow, scope, events).await {
             Ok(fresh) => return Ok((fresh, true)),
             Err(err) => {
+                // Never mask a real 429 rate-limit error behind a secondary fallback flow
+                if is_rate_limit_error(&err) {
+                    bail!("{}", redact_inline(&err.to_string()));
+                }
                 last_err = Some(err);
             }
         }
@@ -616,6 +664,14 @@ mod tests {
         // Header {"alg":"HS256"}, Payload {"sub":"1","exp":4102444800}
         let fake_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIiwiZXhwIjo0MTAyNDQ0ODAwfQ.sig";
         assert_eq!(decode_jwt_exp(fake_jwt), Some(4_102_444_800));
+
+        // Sticky per-bot virtual IPs are deterministic and distinct across users
+        let ip_a1 = virtual_ip_for_identifier("bot-001@redstage.local");
+        let ip_a2 = virtual_ip_for_identifier("bot-001@redstage.local");
+        let ip_b = virtual_ip_for_identifier("bot-002@redstage.local");
+        assert_eq!(ip_a1, ip_a2);
+        assert_ne!(ip_a1, ip_b);
+        assert!(ip_a1.starts_with("198.51."));
     }
 
     #[tokio::test]

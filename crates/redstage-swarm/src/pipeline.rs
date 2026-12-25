@@ -83,7 +83,11 @@ fn default_rps() -> u32 {
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum PipelineStep {
     Http {
         name: String,
@@ -93,13 +97,13 @@ pub enum PipelineStep {
         headers: BTreeMap<String, String>,
         #[serde(default)]
         body: Option<String>,
-        #[serde(default)]
+        #[serde(default, alias = "expect_status")]
         expect_status: Option<u16>,
         #[serde(default)]
         extract: BTreeMap<String, String>,
-        #[serde(default)]
+        #[serde(default, alias = "assert_contains")]
         assert_contains: Option<String>,
-        #[serde(default)]
+        #[serde(default, alias = "assert_not_contains")]
         assert_not_contains: Option<String>,
     },
     Graphql {
@@ -112,7 +116,7 @@ pub enum PipelineStep {
         headers: BTreeMap<String, String>,
         #[serde(default)]
         extract: BTreeMap<String, String>,
-        #[serde(default = "default_true")]
+        #[serde(default = "default_true", alias = "assert_no_errors")]
         assert_no_errors: bool,
     },
     Race {
@@ -124,7 +128,7 @@ pub enum PipelineStep {
         headers: BTreeMap<String, String>,
         #[serde(default)]
         body: Option<String>,
-        #[serde(default)]
+        #[serde(default, alias = "expect_max_succeeded")]
         expect_max_succeeded: Option<usize>,
     },
     Swarm {
@@ -146,9 +150,9 @@ pub enum PipelineStep {
         args: Vec<String>,
         #[serde(default)]
         cwd: Option<String>,
-        #[serde(default = "default_cli_timeout")]
+        #[serde(default = "default_cli_timeout", alias = "timeout_ms")]
         timeout_ms: u64,
-        #[serde(default)]
+        #[serde(default, alias = "expect_exit_code")]
         expect_exit_code: i32,
     },
     /// Universal autonomous Bot Wave: provisions & authenticates N bots using the workspace's
@@ -156,7 +160,7 @@ pub enum PipelineStep {
     #[serde(alias = "bot_wave")]
     BotWave {
         name: String,
-        #[serde(default)]
+        #[serde(default, alias = "workspace_id")]
         workspace_id: Option<String>,
         #[serde(default = "default_bot_role")]
         role: String,
@@ -165,7 +169,7 @@ pub enum PipelineStep {
         concurrency: usize,
         #[serde(default = "default_bot_prefix")]
         prefix: String,
-        #[serde(default)]
+        #[serde(default, alias = "post_auth_steps")]
         post_auth_steps: Vec<redstage_core::AuthStep>,
     },
 }
@@ -1201,7 +1205,6 @@ pub async fn execute_pipeline(
                 let existing = redstage_store::list_identities(ws.clone())
                     .await
                     .unwrap_or_default();
-                let base_idx = existing.iter().filter(|i| i.role == *role).count();
                 let now = crate::auth::now_unix();
                 let clean_prefix: String = prefix
                     .chars()
@@ -1212,9 +1215,21 @@ pub async fn execute_pipeline(
                 } else {
                     clean_prefix
                 };
+                // Pick a collision-free starting index strictly above any previously numbered identity
+                let max_existing_num = existing
+                    .iter()
+                    .filter_map(|i| {
+                        i.label
+                            .rsplit('_')
+                            .next()
+                            .and_then(|s| s.parse::<usize>().ok())
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let base_idx = max_existing_num.max(existing.len());
 
                 let _ = events.send(format!(
-                    "[BOT-WAVE] #{step_num} {name} · démarrage {total} bots `{role}` sur {ws} (concurrence {max_conc}, {} action(s) post-auth)",
+                    "[BOT-WAVE] #{step_num} {name} · démarrage {total} bots `{role}` sur {ws} (1 IP simulée/bot, concurrence {max_conc}, {} action(s) post-auth)",
                     post_auth_steps.len()
                 ));
 
@@ -1225,6 +1240,8 @@ pub async fn execute_pipeline(
                 let role_arc = role.clone();
                 let ws_arc = ws.clone();
                 let prefix_arc = clean_prefix;
+                let rate_limited_hits = Arc::new(AtomicU64::new(0));
+                let first_error_logged = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
                 let outcomes: Vec<(usize, u128, Result<()>)> = stream::iter(1..=total)
                     .map(|idx| {
@@ -1235,7 +1252,18 @@ pub async fn execute_pipeline(
                         let role_s = role_arc.clone();
                         let ws_s = ws_arc.clone();
                         let pref = prefix_arc.clone();
+                        let rl_hits = rate_limited_hits.clone();
+                        let first_logged = first_error_logged.clone();
                         async move {
+                            if rl_hits.load(Ordering::Relaxed) >= 5 {
+                                return (
+                                    idx,
+                                    0,
+                                    Err(anyhow::anyhow!(
+                                        "Interrompu après 5 erreurs 429 consécutives (rate limit cible)"
+                                    )),
+                                );
+                            }
                             let bot_start = Instant::now();
                             let num = base_idx + idx;
                             let label = format!("{pref}_{num:03}");
@@ -1243,7 +1271,7 @@ pub async fn execute_pipeline(
                                 .identifier_template
                                 .replace("{{n}}", &format!("{num:03}"))
                                 .replace("{{label}}", &label);
-                            let credentials = if recipe.default_credentials.is_empty() {
+                            let mut credentials = if recipe.default_credentials.is_empty() {
                                 BTreeMap::from([
                                     ("password".into(), "RedStageDev123!".into()),
                                     ("pin".into(), "2468".into()),
@@ -1251,6 +1279,9 @@ pub async fn execute_pipeline(
                             } else {
                                 recipe.default_credentials.clone()
                             };
+                            credentials
+                                .entry("clientIp".into())
+                                .or_insert_with(|| crate::auth::virtual_ip_for_identifier(&identifier));
                             let mut rec = redstage_core::IdentityRecord {
                                 id: format!("id-{role_s}-{now}-{num}"),
                                 workspace_id: ws_s,
@@ -1285,10 +1316,29 @@ pub async fn execute_pipeline(
                                 Ok(())
                             }
                             .await;
-                            if let Err(ref e) = res {
-                                rec.status = "error".into();
-                                rec.last_error = Some(redact_inline(&e.to_string()));
-                                let _ = redstage_store::upsert_identity(rec).await;
+                            match &res {
+                                Ok(()) => {
+                                    rl_hits.store(0, Ordering::Relaxed);
+                                }
+                                Err(e) => {
+                                    let msg = redact_inline(&e.to_string());
+                                    let lower = msg.to_lowercase();
+                                    let is_rl = lower.contains("429")
+                                        || lower.contains("throttl")
+                                        || lower.contains("too many requests");
+                                    if is_rl {
+                                        rl_hits.fetch_add(1, Ordering::Relaxed);
+                                    } else {
+                                        rec.status = "error".into();
+                                        rec.last_error = Some(msg.clone());
+                                        let _ = redstage_store::upsert_identity(rec).await;
+                                    }
+                                    if !first_logged.swap(true, Ordering::Relaxed) {
+                                        let _ = ev.send(format!(
+                                            "[BOT-WAVE] 1re erreur ({label}) : {msg}"
+                                        ));
+                                    }
+                                }
                             }
                             if idx == 1 || idx == total || idx % 5 == 0 {
                                 let tag = if res.is_ok() { "OK" } else { "ERR" };
