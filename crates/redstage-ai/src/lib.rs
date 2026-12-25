@@ -2,7 +2,9 @@ use anyhow::{Context, Result, bail, ensure};
 use redstage_brain::ProjectBrain;
 use redstage_core::{AuthRecipe, Project, Scope, redact_inline};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use std::{path::Path, process::Stdio, time::Duration};
 
 #[derive(Clone, Default, Debug)]
@@ -399,11 +401,31 @@ pub async fn suggest_missions(
         .collect())
 }
 
-/// Real Antigravity-powered Mission Plan Generator: turns any French prompt + ProjectBrain into executable phases.
+fn validate_pipeline_urls(val: &Value, scope: &Scope) -> bool {
+    match val {
+        Value::Object(map) => {
+            if let Some(url) = map.get("url").and_then(|v| v.as_str())
+                && scope.check(url).is_err()
+            {
+                return false;
+            }
+            map.values().all(|v| validate_pipeline_urls(v, scope))
+        }
+        Value::Array(arr) => arr.iter().all(|v| validate_pipeline_urls(v, scope)),
+        _ => true,
+    }
+}
+
+/// Real Antigravity-powered Mission Plan Generator: turns any French prompt + ProjectBrain into
+/// human-readable phases AND a real, Scope-Guard-validated executable universal `suggestedPipeline`.
+#[allow(clippy::too_many_arguments)]
 pub async fn compile_mission(
     project: &Project,
     project_name: &str,
+    root: &Path,
     brain: &ProjectBrain,
+    running_containers: &[(String, Vec<u16>)],
+    has_auth_recipe: bool,
     provider: &str,
     prompt: &str,
     creds: &AiCredentials,
@@ -431,22 +453,94 @@ pub async fn compile_mission(
         use_time_warp: bool,
         run_pentest: bool,
         phases: Vec<MissionPhase>,
+        #[serde(default)]
+        suggested_pipeline: Option<Value>,
     }
 
     let digest = build_brain_digest(project_name, brain);
     let digest_json = serde_json::to_string(&digest)?;
     let safe_user_prompt = redact_inline(prompt);
+
+    // Collect schema types referenced by operations relevant to the user's prompt
+    let prompt_words: Vec<String> = safe_user_prompt
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 4)
+        .map(str::to_string)
+        .collect();
+    let mut ref_types = std::collections::HashSet::new();
+    let mut matched_ops = Vec::new();
+    for op in &brain.graphql_ops {
+        let lower = op.name.to_lowercase();
+        let hit = prompt_words.iter().any(|w| {
+            lower.contains(w)
+                || (w.starts_with("profil") && lower.contains("profile"))
+                || (w.starts_with("saison") && lower.contains("season"))
+                || (w.starts_with("joueur")
+                    && (lower.contains("profile") || lower.contains("user")))
+                || (w.starts_with("compte")
+                    && (lower.contains("otp")
+                        || lower.contains("auth")
+                        || lower.contains("profile")))
+        });
+        if !hit || matched_ops.len() >= 25 {
+            continue;
+        }
+        let ret = op
+            .return_type
+            .trim_matches(|c: char| matches!(c, '[' | ']' | '!'));
+        if !ret.is_empty() {
+            ref_types.insert(ret.to_string());
+        }
+        for arg in &op.args {
+            if let Some((_, ty)) = arg.split_once(':') {
+                let clean = ty
+                    .split('=')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches(|c: char| matches!(c, '[' | ']' | '!'));
+                if !clean.is_empty() {
+                    ref_types.insert(clean.to_string());
+                }
+            }
+        }
+        matched_ops.push(redact_inline(&format!(
+            "{} {}({}) -> {}",
+            op.kind,
+            op.name,
+            op.args.join(", "),
+            op.return_type
+        )));
+    }
+    let schema_hints = extract_auth_schema_hints(root, brain, &ref_types);
+    let containers_summary: Vec<String> = running_containers
+        .iter()
+        .map(|(name, ports)| format!("{name} ports={ports:?}"))
+        .collect();
+
     let ai_prompt = format!(
         "You are RedStage AI Director. Project context JSON (redacted): {digest_json}\n\
-         User mission in French: {safe_user_prompt}\n\
-         Generate an actionable step-by-step simulation plan as a single JSON object without markdown fences, with exact keys:\n\
+         Running Docker containers: {containers_summary:?}\n\
+         Has saved AuthRecipe for workspace `{project_name}`: {has_auth_recipe}\n\
+         Matched GraphQL ops for this prompt: {matched_ops:?}\n\
+         EXACT Schema input/output definitions (ONLY use fields that literally exist here!):\n{schema_hints}\n\
+         User mission in French: {safe_user_prompt}\n\n\
+         Generate an actionable step-by-step simulation plan AND a real executable `suggestedPipeline` JSON object (no markdown fences) with exact keys:\n\
          - summary (concise French summary string)\n\
          - actors (integer 1..500)\n\
          - heroes (integer 1..5)\n\
          - days (integer 0..30)\n\
          - useTimeWarp (boolean)\n\
          - runPentest (boolean)\n\
-         - phases (array of 4..8 objects, each with: index (1..N), actor (string), kind (one of docker, playwright, api, race, swarm, timewarp, pentest), title (French), detail (precise French technical action referencing real operations/services from the project context), endpoint (nullable localhost URL or GraphQL/REST op name)).\n\
+         - phases (array of 4..8 objects, each with: index (1..N), actor (string), kind (one of docker, playwright, api, race, swarm, timewarp, pentest), title (French), detail (precise French technical action referencing real operations/services from the project context), endpoint (nullable localhost URL or GraphQL/REST op name))\n\
+         - suggestedPipeline (object matching RedStage PipelineSpec: {{\"name\": \"...\", \"workspaceId\": \"{project_name}\", \"maxRps\": 60, \"allowlist\": [], \"variables\": {{}}, \"steps\": [...]}}).\n\
+         Available universal step kinds in `suggestedPipeline.steps` (ALL urls MUST be http://127.0.0.1:<port>/...):\n\
+         1. `botWave`: {{\"kind\":\"botWave\",\"name\":\"...\",\"workspaceId\":\"{project_name}\",\"role\":\"user\",\"count\":<1..500>,\"concurrency\":3,\"prefix\":\"sim\",\"postAuthSteps\":[{{\"name\":\"...\",\"method\":\"POST\",\"url\":\"http://127.0.0.1:<port>/...\",\"headers\":{{\"Content-Type\":\"application/json\"}},\"body\":\"...\",\"optional\":false}}]}} — use `botWave` whenever the user asks to create/sign up/simulate N users performing authenticated actions! Inside `postAuthSteps`, RedStage automatically attaches each bot's fresh Bearer/Cookie session and expands `{{{{label}}}}`, `{{{{identifier}}}}`, and `{{{{random:OPT1|OPT2|...}}}}` (e.g. `{{{{random:AVATAR_01|AVATAR_02|AVATAR_03|AVATAR_04|AVATAR_05|AVATAR_06|AVATAR_07|AVATAR_08}}}}`).\n\
+         2. `graphql`: {{\"kind\":\"graphql\",\"name\":\"...\",\"url\":\"http://127.0.0.1:<port>/graphql\",\"query\":\"...\",\"headers\":{{}},\"extract\":{{}},\"assertNoErrors\":true}}\n\
+         3. `http`: {{\"kind\":\"http\",\"name\":\"...\",\"method\":\"GET\",\"url\":\"http://127.0.0.1:<port>/...\",\"headers\":{{}},\"expectStatus\":200}}\n\
+         4. `race`: {{\"kind\":\"race\",\"name\":\"...\",\"parallel\":10,\"method\":\"POST\",\"url\":\"...\",\"headers\":{{}},\"body\":\"...\"}}\n\
+         5. `swarm`: {{\"kind\":\"swarm\",\"name\":\"...\",\"actors\":50,\"concurrency\":16,\"method\":\"POST\",\"url\":\"...\",\"headers\":{{}},\"body\":\"...\"}}\n\
          Return ONLY valid JSON."
     );
 
@@ -472,52 +566,13 @@ pub async fn compile_mission(
         })
         .collect();
 
-    let is_ligeo = digest.project_name.to_lowercase().contains("ligeo")
-        || digest
-            .sample_graphql_ops
-            .iter()
-            .any(|o| o.contains("publicSiteConfig"));
-
-    let suggested_pipeline = if is_ligeo {
-        Some(json!({
-            "name": format!("Plan IA Antigravity · {}", digest.project_name),
-            "maxRps": 120,
-            "allowlist": ["node --version"],
-            "variables": {},
-            "steps": [
-                {
-                    "kind": "graphql",
-                    "name": "Lecture config publique Ligeo",
-                    "url": "http://127.0.0.1:3000/graphql",
-                    "query": "{ publicSiteConfig { effectivePhase showAlertBanner showDownloadLinks showPassesSection } }",
-                    "headers": {},
-                    "extract": { "phase": "/data/publicSiteConfig/effectivePhase" },
-                    "assertNoErrors": true
-                },
-                {
-                    "kind": "race",
-                    "name": "Barrière concurrence ×10",
-                    "parallel": 10,
-                    "method": "POST",
-                    "url": "http://127.0.0.1:3000/graphql",
-                    "headers": {},
-                    "body": "{\"query\":\"{ publicSiteConfig { effectivePhase } }\"}"
-                },
-                {
-                    "kind": "swarm",
-                    "name": format!("Foule {} Virtual Bots", actors.min(100)),
-                    "actors": actors.min(100),
-                    "concurrency": 16,
-                    "method": "POST",
-                    "url": "http://127.0.0.1:3000/graphql",
-                    "headers": {},
-                    "body": "{\"query\":\"{ publicSiteConfig { effectivePhase } }\"}"
-                }
-            ]
-        }))
-    } else {
-        None
-    };
+    let scope = Scope::local_only(120);
+    let suggested_pipeline = parsed.suggested_pipeline.filter(|pipe| {
+        pipe.get("steps")
+            .and_then(|s| s.as_array())
+            .is_some_and(|arr| !arr.is_empty())
+            && validate_pipeline_urls(pipe, &scope)
+    });
 
     Ok(CompiledMission {
         provider: format!("agy ({})", creds.agy_model),
@@ -585,12 +640,12 @@ pub async fn diagnose_issue(
     })
 }
 
-/// Extracts a bounded, strictly redacted excerpt of auth-related GraphQL/OpenAPI types from any project root.
-fn extract_auth_schema_hints(root: &Path, brain: &ProjectBrain) -> String {
-    let keywords = [
-        "auth", "login", "otp", "pin", "register", "signup", "token", "refresh", "totp", "session",
-        "password", "profile", "admin",
-    ];
+/// Extracts exact, strictly redacted GraphQL input/output type definitions referenced by target operations.
+fn extract_auth_schema_hints(
+    root: &Path,
+    brain: &ProjectBrain,
+    referenced_types: &std::collections::HashSet<String>,
+) -> String {
     let mut hints = String::new();
     for rel in &brain.files {
         let lower = rel.to_lowercase();
@@ -604,8 +659,13 @@ fn extract_auth_schema_hints(root: &Path, brain: &ProjectBrain) -> String {
         for line in raw.lines() {
             let trimmed = line.trim();
             if trimmed.starts_with("input ") || trimmed.starts_with("type ") {
-                let l = trimmed.to_lowercase();
-                capture = keywords.iter().any(|k| l.contains(k));
+                let type_name = trimmed
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .trim_end_matches('{')
+                    .trim();
+                capture = referenced_types.contains(type_name);
             }
             if capture {
                 hints.push_str(line);
@@ -614,12 +674,12 @@ fn extract_auth_schema_hints(root: &Path, brain: &ProjectBrain) -> String {
                     capture = false;
                     hints.push('\n');
                 }
-                if hints.len() >= 3200 {
+                if hints.len() >= 5500 {
                     break;
                 }
             }
         }
-        if hints.len() >= 3200 {
+        if hints.len() >= 5500 {
             break;
         }
     }
@@ -641,26 +701,45 @@ pub async fn infer_auth_recipe(
     );
     let keywords = [
         "auth", "login", "otp", "pin", "register", "signup", "token", "refresh", "totp", "session",
-        "password", "profile", "admin", "verify", "me",
+        "password", "profile", "verify",
     ];
-    let auth_gql_ops: Vec<String> = brain
-        .graphql_ops
-        .iter()
-        .filter(|op| {
-            let n = op.name.to_lowercase();
-            keywords.iter().any(|k| n.contains(k))
-        })
-        .take(40)
-        .map(|op| {
-            redact_inline(&format!(
-                "{} {}({}) -> {}",
-                op.kind,
-                op.name,
-                op.args.join(", "),
-                op.return_type
-            ))
-        })
-        .collect();
+    let mut referenced_types = std::collections::HashSet::new();
+    let mut auth_gql_ops: Vec<String> = Vec::new();
+    for op in &brain.graphql_ops {
+        let n = op.name.to_lowercase();
+        if !keywords.iter().any(|k| n.contains(k)) {
+            continue;
+        }
+        if auth_gql_ops.len() >= 35 {
+            break;
+        }
+        let ret_clean = op
+            .return_type
+            .trim_matches(|c: char| matches!(c, '[' | ']' | '!'));
+        if !ret_clean.is_empty() {
+            referenced_types.insert(ret_clean.to_string());
+        }
+        for arg in &op.args {
+            if let Some((_, ty)) = arg.split_once(':') {
+                let clean = ty
+                    .split('=')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches(|c: char| matches!(c, '[' | ']' | '!'));
+                if !clean.is_empty() {
+                    referenced_types.insert(clean.to_string());
+                }
+            }
+        }
+        auth_gql_ops.push(redact_inline(&format!(
+            "{} {}({}) -> {}",
+            op.kind,
+            op.name,
+            op.args.join(", "),
+            op.return_type
+        )));
+    }
     let auth_rest_routes: Vec<String> = brain
         .openapi_routes
         .iter()
@@ -675,7 +754,7 @@ pub async fn infer_auth_recipe(
         .iter()
         .map(|(name, ports)| format!("{name} ports={ports:?}"))
         .collect();
-    let schema_hints = extract_auth_schema_hints(root, brain);
+    let schema_hints = extract_auth_schema_hints(root, brain, &referenced_types);
 
     let ai_prompt = format!(
         "You are RedStage Auth Architect. Inspect this redacted project metadata and produce ONE universal AuthRecipe JSON object (no markdown fences) that lets automated bots sign up, log in, refresh expired tokens, and optionally authenticate a privileged admin.\n\

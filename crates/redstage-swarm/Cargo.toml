@@ -15,4 +15,5 @@ futures-util.workspace = true
 regex.workspace = true
 redstage-core = {path="../redstage-core"}
 redstage-docker = {path="../redstage-docker"}
+redstage-store = {path="../redstage-store"}
 serde.workspace = true

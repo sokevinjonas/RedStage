@@ -4,8 +4,11 @@ use reqwest::{Client, Method, redirect::Policy};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+static PICK_NONCE: AtomicU64 = AtomicU64::new(1);
 use tokio::sync::broadcast::Sender;
 
 pub fn now_unix() -> i64 {
@@ -168,13 +171,58 @@ pub fn decode_jwt_exp(token: &str) -> Option<i64> {
     val.get("exp").and_then(|v| v.as_i64())
 }
 
+fn expand_random_placeholders(input: &str) -> String {
+    let mut out = input.to_string();
+    while let Some(start) = out.find("{{random:") {
+        let rest = &out[start + "{{random:".len()..];
+        let Some(end_rel) = rest.find("}}") else {
+            break;
+        };
+        let choices: Vec<&str> = rest[..end_rel]
+            .split('|')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let picked = if choices.is_empty() {
+            String::new()
+        } else {
+            let n = PICK_NONCE.fetch_add(1, Ordering::Relaxed) as usize;
+            let t = now_unix().unsigned_abs() as usize;
+            choices[(n.wrapping_mul(31).wrapping_add(t)) % choices.len()].to_string()
+        };
+        out.replace_range(start..start + "{{random:".len() + end_rel + 2, &picked);
+    }
+    out
+}
+
+fn check_unresolved_templates(text: &str, label: &str, step_name: &str) -> Result<()> {
+    if text.contains("{{totp}}") {
+        bail!(
+            "Étape `{step_name}` : secret TOTP Base32 manquant pour `{label}` — renseigne « Secret TOTP Base32 dev » dans Secrets & Clés."
+        );
+    }
+    if text.contains("{{otp}}") {
+        bail!(
+            "Étape `{step_name}` : code OTP non reçu pour `{label}` — vérifie `otpSource` (conteneur Docker serveur) dans la recette Auth."
+        );
+    }
+    if let Some(pos) = text.find("{{cred.") {
+        let rest = &text[pos + "{{cred.".len()..];
+        let key = rest.split("}}").next().unwrap_or("?");
+        bail!(
+            "Étape `{step_name}` : credential `{key}` manquant sur le profil `{label}` — renseigne-le dans Secrets & Clés."
+        );
+    }
+    Ok(())
+}
+
 fn render_template(
     template: &str,
     identity: &IdentityRecord,
     vars: &BTreeMap<String, String>,
     totp: Option<&str>,
 ) -> String {
-    let mut out = template.to_string();
+    let mut out = expand_random_placeholders(template);
     out = out.replace("{{identifier}}", &identity.identifier);
     out = out.replace("{{email}}", &identity.identifier);
     out = out.replace("{{label}}", &identity.label);
@@ -254,10 +302,12 @@ async fn run_single_step(
     }
     for (k, v) in &step.headers {
         let rendered = render_template(v, identity, vars, totp.as_deref());
+        check_unresolved_templates(&rendered, &identity.label, &step.name)?;
         req = req.header(k, rendered);
     }
     if let Some(body) = &step.body {
         let rendered = render_template(body, identity, vars, totp.as_deref());
+        check_unresolved_templates(&rendered, &identity.label, &step.name)?;
         if !step
             .headers
             .keys()
@@ -444,6 +494,40 @@ pub async fn execute_auth_flow(
             "[AUTH] {} ({}) authentifié via flux `{flow_name}`",
             updated.label, updated.role
         ));
+    }
+    Ok(updated)
+}
+
+/// Runs arbitrary authenticated post-auth steps on a single identity (e.g. createProfile, pick avatar, submit form).
+pub async fn run_auth_steps_on_identity(
+    recipe: &AuthRecipe,
+    steps: &[AuthStep],
+    identity: &IdentityRecord,
+    scope: &Scope,
+    events: Option<&Sender<String>>,
+) -> Result<IdentityRecord> {
+    if steps.is_empty() {
+        return Ok(identity.clone());
+    }
+    let client = Client::builder()
+        .redirect(Policy::none())
+        .timeout(Duration::from_secs(20))
+        .build()?;
+    let mut updated = identity.clone();
+    let mut vars = BTreeMap::new();
+    for step in steps {
+        match run_single_step(&client, recipe, step, &mut updated, &mut vars, scope).await {
+            Ok(()) => {}
+            Err(_err) if step.optional => {
+                if let Some(tx) = events {
+                    let _ = tx.send(format!(
+                        "[BOT] {} · étape optionnelle `{}` ignorée",
+                        updated.label, step.name
+                    ));
+                }
+            }
+            Err(err) => return Err(err),
+        }
     }
     Ok(updated)
 }

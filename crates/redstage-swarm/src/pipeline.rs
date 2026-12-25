@@ -65,6 +65,8 @@ fn percentile_us(times: &mut [u128], p: usize) -> u128 {
 #[serde(rename_all = "camelCase")]
 pub struct PipelineSpec {
     pub name: String,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
     #[serde(default = "default_rps")]
     pub max_rps: u32,
     #[serde(default)]
@@ -149,6 +151,33 @@ pub enum PipelineStep {
         #[serde(default)]
         expect_exit_code: i32,
     },
+    /// Universal autonomous Bot Wave: provisions & authenticates N bots using the workspace's
+    /// SQLite `AuthRecipe`, persists sessions, and runs optional authenticated `postAuthSteps` per bot.
+    #[serde(alias = "bot_wave")]
+    BotWave {
+        name: String,
+        #[serde(default)]
+        workspace_id: Option<String>,
+        #[serde(default = "default_bot_role")]
+        role: String,
+        count: usize,
+        #[serde(default = "default_bot_concurrency")]
+        concurrency: usize,
+        #[serde(default = "default_bot_prefix")]
+        prefix: String,
+        #[serde(default)]
+        post_auth_steps: Vec<redstage_core::AuthStep>,
+    },
+}
+
+fn default_bot_role() -> String {
+    "user".into()
+}
+fn default_bot_concurrency() -> usize {
+    4
+}
+fn default_bot_prefix() -> String {
+    "sim".into()
 }
 
 fn default_true() -> bool {
@@ -1118,6 +1147,227 @@ pub async fn execute_pipeline(
                     }
                 }
             }
+
+            PipelineStep::BotWave {
+                name,
+                workspace_id,
+                role,
+                count,
+                concurrency,
+                prefix,
+                post_auth_steps,
+            } => {
+                let ws = workspace_id
+                    .clone()
+                    .or_else(|| spec.workspace_id.clone())
+                    .unwrap_or_else(|| "default".into());
+                let total = (*count).clamp(1, 500);
+                let Some(recipe) = redstage_store::get_auth_recipe(ws.clone())
+                    .await
+                    .ok()
+                    .flatten()
+                else {
+                    failed_requests += 1;
+                    let msg = format!(
+                        "Aucune recette Auth enregistrée pour `{ws}` — détecte-la d'abord dans Secrets & Clés."
+                    );
+                    let _ = events.send(format!("[BOT-WAVE] #{step_num} {name} · {msg}"));
+                    step_outcomes.push(StepOutcome {
+                        index: step_num,
+                        kind: format!("BOT-WAVE ×{total}"),
+                        name: name.clone(),
+                        ok: false,
+                        duration_ms: step_start.elapsed().as_millis(),
+                        status: None,
+                        detail: msg,
+                        assertions: vec!["Recette Auth requise".into()],
+                        p50_us: None,
+                        p95_us: None,
+                        p99_us: None,
+                        release_skew_us: None,
+                        succeeded: Some(0),
+                        rejected: Some(total),
+                        stdout_preview: None,
+                    });
+                    continue;
+                };
+
+                // Keep concurrency gentle when intercepting dev OTPs from Docker logs
+                let max_conc = if recipe.otp_source.is_some() {
+                    (*concurrency).clamp(1, 3)
+                } else {
+                    (*concurrency).clamp(1, 24)
+                };
+                let existing = redstage_store::list_identities(ws.clone())
+                    .await
+                    .unwrap_or_default();
+                let base_idx = existing.iter().filter(|i| i.role == *role).count();
+                let now = crate::auth::now_unix();
+                let clean_prefix: String = prefix
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                    .collect();
+                let clean_prefix = if clean_prefix.is_empty() {
+                    "sim".to_string()
+                } else {
+                    clean_prefix
+                };
+
+                let _ = events.send(format!(
+                    "[BOT-WAVE] #{step_num} {name} · démarrage {total} bots `{role}` sur {ws} (concurrence {max_conc}, {} action(s) post-auth)",
+                    post_auth_steps.len()
+                ));
+
+                let recipe_arc = Arc::new(recipe);
+                let scope_arc = Arc::new(scope.clone());
+                let post_steps_arc = Arc::new(post_auth_steps.clone());
+                let events_arc = events.clone();
+                let role_arc = role.clone();
+                let ws_arc = ws.clone();
+                let prefix_arc = clean_prefix;
+
+                let outcomes: Vec<(usize, u128, Result<()>)> = stream::iter(1..=total)
+                    .map(|idx| {
+                        let recipe = recipe_arc.clone();
+                        let scope = scope_arc.clone();
+                        let post_steps = post_steps_arc.clone();
+                        let ev = events_arc.clone();
+                        let role_s = role_arc.clone();
+                        let ws_s = ws_arc.clone();
+                        let pref = prefix_arc.clone();
+                        async move {
+                            let bot_start = Instant::now();
+                            let num = base_idx + idx;
+                            let label = format!("{pref}_{num:03}");
+                            let identifier = recipe
+                                .identifier_template
+                                .replace("{{n}}", &format!("{num:03}"))
+                                .replace("{{label}}", &label);
+                            let credentials = if recipe.default_credentials.is_empty() {
+                                BTreeMap::from([
+                                    ("password".into(), "RedStageDev123!".into()),
+                                    ("pin".into(), "2468".into()),
+                                ])
+                            } else {
+                                recipe.default_credentials.clone()
+                            };
+                            let mut rec = redstage_core::IdentityRecord {
+                                id: format!("id-{role_s}-{now}-{num}"),
+                                workspace_id: ws_s,
+                                role: role_s,
+                                label: label.clone(),
+                                identifier,
+                                credentials,
+                                session: redstage_core::IdentitySession::default(),
+                                expires_at: None,
+                                status: "pending".into(),
+                                last_error: None,
+                                last_auth_at: None,
+                                created_at: now,
+                            };
+                            let res: Result<()> = async {
+                                let (authed, _) = crate::auth::ensure_fresh_identity(
+                                    &recipe, &rec, &scope, None, true,
+                                )
+                                .await?;
+                                rec = redstage_store::upsert_identity(authed).await?;
+                                if !post_steps.is_empty() {
+                                    let done = crate::auth::run_auth_steps_on_identity(
+                                        &recipe,
+                                        &post_steps,
+                                        &rec,
+                                        &scope,
+                                        None,
+                                    )
+                                    .await?;
+                                    rec = redstage_store::upsert_identity(done).await?;
+                                }
+                                Ok(())
+                            }
+                            .await;
+                            if let Err(ref e) = res {
+                                rec.status = "error".into();
+                                rec.last_error = Some(redact_inline(&e.to_string()));
+                                let _ = redstage_store::upsert_identity(rec).await;
+                            }
+                            if idx == 1 || idx == total || idx % 5 == 0 {
+                                let tag = if res.is_ok() { "OK" } else { "ERR" };
+                                let _ = ev.send(format!(
+                                    "[BOT-WAVE] {idx}/{total} · {label} · {tag} ({} ms)",
+                                    bot_start.elapsed().as_millis()
+                                ));
+                            }
+                            (idx, bot_start.elapsed().as_micros(), res)
+                        }
+                    })
+                    .buffer_unordered(max_conc)
+                    .collect()
+                    .await;
+
+                let mut succeeded = 0usize;
+                let mut rejected = 0usize;
+                let mut first_err: Option<String> = None;
+                let mut latencies = Vec::with_capacity(total);
+                for (actor_id, us, res) in outcomes {
+                    latencies.push(us);
+                    all_times.push(us);
+                    let ok_bot = res.is_ok();
+                    if ok_bot {
+                        succeeded += 1;
+                    } else {
+                        rejected += 1;
+                        failed_requests += 1;
+                        if first_err.is_none()
+                            && let Err(e) = res
+                        {
+                            first_err = Some(redact_inline(&e.to_string()));
+                        }
+                    }
+                    all_ops.push(PipelineOperation {
+                        at_ms: now_ms(),
+                        step: format!("BOT-WAVE×{total}"),
+                        actor: actor_id,
+                        us,
+                        ok: ok_bot,
+                        status: Some(if ok_bot { 200 } else { 500 }),
+                    });
+                }
+                let dur_ms = step_start.elapsed().as_millis().max(1);
+                let p50 = percentile_us(&mut latencies, 50);
+                let p95 = percentile_us(&mut latencies, 95);
+                let p99 = percentile_us(&mut latencies, 99);
+                let ok = rejected == 0;
+                let mut assertions = vec![
+                    format!("Bots créés & authentifiés : {succeeded}/{total}"),
+                    format!("Erreurs : {rejected}"),
+                ];
+                if let Some(err) = first_err {
+                    assertions.push(format!("1re erreur : {err}"));
+                }
+                let _ = events.send(format!(
+                    "[BOT-WAVE] #{step_num} {name} · terminé : {succeeded}/{total} OK · P95 {:.0} ms",
+                    p95 as f64 / 1000.0
+                ));
+                step_outcomes.push(StepOutcome {
+                    index: step_num,
+                    kind: format!("BOT-WAVE ×{total}"),
+                    name: name.clone(),
+                    ok,
+                    duration_ms: dur_ms,
+                    status: None,
+                    detail: format!(
+                        "{succeeded}/{total} bots opérationnels (enregistrés en SQLite)"
+                    ),
+                    assertions,
+                    p50_us: Some(p50),
+                    p95_us: Some(p95),
+                    p99_us: Some(p99),
+                    release_skew_us: None,
+                    succeeded: Some(succeeded),
+                    rejected: Some(rejected),
+                    stdout_preview: None,
+                });
+            }
         }
     }
 
@@ -1215,6 +1465,7 @@ mod tests {
 
         let spec = PipelineSpec {
             name: "Test Extract + Race".into(),
+            workspace_id: None,
             max_rps: 200,
             root_dir: None,
             allowlist: vec!["node --version".into()],

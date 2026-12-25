@@ -1274,6 +1274,7 @@ dependencies = [
  "futures-util",
  "redstage-core",
  "redstage-docker",
+ "redstage-store",
  "regex",
  "reqwest",
  "serde",

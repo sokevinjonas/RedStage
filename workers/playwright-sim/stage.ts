@@ -370,7 +370,30 @@ async function runLiveMode(browser: Awaited<ReturnType<typeof chromium.launch>>,
       await page.clock.fastForward(days * 86_400_000);
     }
     send({ log: `Acteur ${i} (${isAdminSlot ? "Admin Desktop" : i === 0 ? "Desktop" : "Mobile"}) → ${url}` });
-    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 15_000 });
+    try {
+      await page.goto(url, { waitUntil: "domcontentloaded", timeout: 15_000 });
+    } catch (err) {
+      const reason = redactText(String(err)).slice(0, 140);
+      send({
+        log: `Acteur ${i} · impossible de joindre ${url} (service arrêté ou port fermé) : ${reason}`,
+      });
+      await page
+        .setContent(
+          `<!doctype html><html lang="fr"><head><meta charset="utf-8"><style>
+          body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#f5f6f8;color:#14171d;font:14px/1.55 Inter,system-ui,sans-serif;padding:24px;box-sizing:border-box}
+          main{max-width:460px;background:#fff;border:1px solid #d5dbe4;border-radius:10px;padding:20px}
+          h1{margin:0 0 8px;font-size:16px;color:#c81e3a}
+          code{display:block;margin:10px 0;padding:8px 10px;background:#f8f9fb;border:1px solid #e2e6ed;border-radius:6px;font-size:12px;word-break:break-all}
+          p{margin:6px 0;color:#4b5563}
+          </style></head><body><main>
+          <h1>Service inaccessible sur cet acteur</h1>
+          <code>${url.replace(/[<>&"]/g, "")}</code>
+          <p>Aucun serveur local ne répond sur cette URL (port fermé ou conteneur arrêté).</p>
+          <p>Démarre le service concerné ou utilise un preset actif (ex. <strong>:8090</strong> + <strong>:5173</strong>) ou change l’URL ci-dessus.</p>
+          </main></body></html>`,
+        )
+        .catch(() => {});
+    }
     contexts.push(context);
     pages.push(page);
   }

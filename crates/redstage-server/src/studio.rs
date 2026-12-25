@@ -214,7 +214,8 @@ pub async fn ai_compile(
             Json(json!({ "error": "Projet introuvable pour générer le plan." })),
         ));
     };
-    let brain = tokio::task::spawn_blocking(move || redstage_brain::scan(&root))
+    let root_for_scan = root.clone();
+    let brain = tokio::task::spawn_blocking(move || redstage_brain::scan(&root_for_scan))
         .await
         .map_err(|_| {
             (
@@ -228,10 +229,36 @@ pub async fn ai_compile(
                 Json(json!({ "error": "Échec lecture projet" })),
             )
         })?;
+    let ws = req
+        .stack
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&name)
+        .to_string();
+    let containers: Vec<(String, Vec<u16>)> = redstage_docker::discover_stacks()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .find(|s| s.project == ws || s.project == name)
+        .map(|s| {
+            s.containers
+                .into_iter()
+                .map(|c| (c.name, c.ports))
+                .collect()
+        })
+        .unwrap_or_default();
+    let has_auth_recipe = redstage_store::get_auth_recipe(ws.clone())
+        .await
+        .ok()
+        .flatten()
+        .is_some();
     let mission = redstage_ai::compile_mission(
         &app.project,
-        &name,
+        &ws,
+        &root,
         &brain,
+        &containers,
+        has_auth_recipe,
         &req.provider,
         &req.prompt,
         &creds,

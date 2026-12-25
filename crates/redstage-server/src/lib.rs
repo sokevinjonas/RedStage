@@ -439,6 +439,9 @@ async fn run_universal_pipeline(
         .stack
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| app.project.project.clone());
+    if spec.workspace_id.is_none() {
+        spec.workspace_id = Some(ws.clone());
+    }
     identities::inject_fresh_pipeline_tokens(&ws, &mut spec, &app.events).await;
     let mut task = app.task.lock().await;
     if task
