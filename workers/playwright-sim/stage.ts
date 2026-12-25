@@ -661,12 +661,42 @@ async function runLiveMode(browser: Awaited<ReturnType<typeof chromium.launch>>,
                   .replace(/\s+/g, " ")
                   .trim()
                   .slice(0, 900);
-                return { pageText, elements };
+                const hasCanvas = document.querySelectorAll("canvas").length > 0;
+                const hasComposeOrFlutter = Boolean(
+                  document.querySelector(
+                    "compose-component, flt-glass-pane, flutter-view, #unity-canvas",
+                  ),
+                );
+                const shadowRootCount = Array.from(
+                  document.querySelectorAll("*"),
+                ).filter((el) => el.shadowRoot !== null).length;
+                const isCanvasOrWasm =
+                  elements.length === 0 &&
+                  (hasCanvas || hasComposeOrFlutter || shadowRootCount > 0);
+                return { pageText, elements, isCanvasOrWasm, hasComposeOrFlutter, shadowRootCount };
               }),
               4500,
               "inspect_dom",
             );
             const title = await withTimeout(page.title(), 1500, "page.title").catch(() => "");
+            let screenshotBase64: string | undefined;
+            if (snapshot.isCanvasOrWasm) {
+              try {
+                // Give Wasm/Canvas apps a tiny beat if still painting initial screen
+                await page.waitForLoadState("networkidle", { timeout: 2500 }).catch(() => {});
+                const shot = await withTimeout(
+                  sessions[selected].send("Page.captureScreenshot", {
+                    format: "jpeg",
+                    quality: 78,
+                  }),
+                  3000,
+                  "visionScreenshot",
+                );
+                screenshotBase64 = shot.data;
+              } catch {
+                // screenshot optional fallback
+              }
+            }
             send({
               domSnapshot: {
                 actor: selected,
@@ -676,6 +706,9 @@ async function runLiveMode(browser: Awaited<ReturnType<typeof chromium.launch>>,
                 title: redactText(title),
                 pageTextSummary: redactText(snapshot.pageText),
                 elements: snapshot.elements,
+                isCanvasOrWasm: snapshot.isCanvasOrWasm,
+                hasComposeOrFlutter: snapshot.hasComposeOrFlutter,
+                screenshotBase64,
               },
             });
             captured = true;

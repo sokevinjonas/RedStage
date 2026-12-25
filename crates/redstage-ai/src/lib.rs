@@ -237,6 +237,15 @@ fn is_agy_auth_failure(success: bool, stderr: &str, stdout: &str) -> bool {
 
 /// Calls Antigravity CLI (`agy`) in non-interactive JSON mode using the user's signed-in Google account.
 pub async fn invoke_agy_raw(prompt_text: &str, creds: &AiCredentials) -> Result<String> {
+    invoke_agy_with_dir(prompt_text, None, creds).await
+}
+
+/// Calls Antigravity CLI (`agy`), optionally exposing a single sandboxed temp directory (e.g. for Vision screenshot reads).
+pub async fn invoke_agy_with_dir(
+    prompt_text: &str,
+    add_dir: Option<&Path>,
+    creds: &AiCredentials,
+) -> Result<String> {
     let bin = creds
         .agy_path
         .as_deref()
@@ -265,21 +274,27 @@ pub async fn invoke_agy_raw(prompt_text: &str, creds: &AiCredentials) -> Result<
     let safe_prompt = redact_inline(prompt_text);
     let print_arg = format!("--print={safe_prompt}");
 
+    let mut args = vec![
+        "--output-format".to_string(),
+        "json".to_string(),
+        "--disable-slash-commands".to_string(),
+        "--print-timeout".to_string(),
+        "100s".to_string(),
+        "--model".to_string(),
+        model,
+    ];
+    if let Some(dir) = add_dir {
+        args.push("--add-dir".to_string());
+        args.push(dir.to_string_lossy().to_string());
+    }
+    args.push(print_arg);
+
     let mut cmd = tokio::process::Command::new(bin);
     let output = tokio::time::timeout(
         Duration::from_secs(115),
         cmd.current_dir(std::env::temp_dir())
             .stdin(Stdio::null())
-            .args([
-                "--output-format",
-                "json",
-                "--disable-slash-commands",
-                "--print-timeout",
-                "100s",
-                "--model",
-                &model,
-                &print_arg,
-            ])
+            .args(&args)
             .kill_on_drop(true)
             .output(),
     )
@@ -866,10 +881,14 @@ pub async fn infer_auth_recipe(
 #[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserActionDecision {
-    /// One of: `fill`, `click`, `select`, `scroll`, `goto`, `switch_actor`, `wait`, `done`.
+    /// One of: `fill`, `click`, `click_xy`, `type_text`, `select`, `scroll`, `goto`, `switch_actor`, `wait`, `done`.
     pub action: String,
     #[serde(default)]
     pub element_id: Option<u32>,
+    #[serde(default)]
+    pub click_x: Option<f64>,
+    #[serde(default)]
+    pub click_y: Option<f64>,
     #[serde(default)]
     pub label: Option<String>,
     #[serde(default)]
@@ -890,15 +909,19 @@ pub struct BrowserActionDecision {
 }
 
 /// Autonomous Playwright AI Pilot decision engine powered by Antigravity (`agy`).
-/// Receives ONLY redacted DOM metadata + placeholder names (ZERO raw passwords/tokens/OTPs).
+/// Supports both fast HTML DOM mode AND Vision mode (screenshot + normalized `click_xy` / `type_text`)
+/// for Compose Multiplatform Wasm, Flutter Web, Canvas, or closed Shadow DOM apps.
+/// Receives ONLY redacted metadata + placeholder names (ZERO raw passwords/tokens/OTPs).
 #[allow(clippy::too_many_arguments)]
 pub async fn decide_browser_action(
     project: &Project,
     goal: &str,
     actor_role: &str,
+    allowed_origin: &str,
     has_actor_identity: bool,
     actor_urls: &[String],
     dom_snapshot: &Value,
+    screenshot_path: Option<&Path>,
     recent_network_errors: &[String],
     history: &[String],
     available_placeholders: &[String],
@@ -927,33 +950,57 @@ pub async fn decide_browser_action(
         .collect();
     let safe_actor_urls: Vec<String> = actor_urls.iter().map(|u| redact_inline(u)).collect();
 
+    let vision_block = if let Some(img_path) = screenshot_path {
+        format!(
+            "\nVISION MODE ACTIVE (Canvas / Wasm / Compose / Flutter Web / Shadow DOM app):\n\
+             READ the live browser screenshot file `{}` first!\n\
+             Because there are NO standard HTML DOM buttons, you MUST pilot the UI visually using:\n\
+             - `\"action\": \"click_xy\"` with normalized `\"clickX\"` (0.0..1.0 left→right) and `\"clickY\"` (0.0..1.0 top→bottom) pointing right at the center of the visible button/tab/input/link, plus a concise `\"label\"`.\n\
+             - `\"action\": \"type_text\"` with `\"value\"` (use allowed placeholders if typing auth fields) and optional `\"submit\": true` ONLY AFTER you clicked an input field in the previous step.\n\
+             - `\"action\": \"scroll\"` with `\"scrollY\"` to explore lower sections.\n",
+            img_path.display()
+        )
+    } else {
+        String::new()
+    };
+
     let ai_prompt = format!(
         "You are RedStage Autonomous Browser Agent piloting a live Playwright browser.\n\
          User visual goal (French): {safe_goal}\n\
          Current actor role: {actor_role}\n\
+         STRICT ORIGIN LOCK — current actor MUST stay on origin: `{allowed_origin}`. NEVER emit `goto` to any different host or port!\n\
          Configured identity exists in RedStage Secrets for this role: {has_actor_identity}\n\
          Open browser actor tabs (index -> URL): {safe_actor_urls:?}\n\
          Docker dev OTP capture available: {has_otp_capture}\n\
          ONLY placeholders you are allowed to emit inside `value` (NEVER invent placeholders outside this list!): {available_placeholders:?}\n\
          Recent HTTP/GraphQL errors on the page: {safe_net_errs:?}\n\
          Recent actions already executed: {safe_hist:?}\n\
-         Current visible page DOM snapshot JSON: {safe_dom}\n\n\
+         Current visible page DOM snapshot JSON: {safe_dom}\n\
+         {vision_block}\n\
          Choose the SINGLE best next browser action to progress toward the user goal.\n\
          CRITICAL RULES:\n\
-         1. If the current page is an authentication/login screen AND `Configured identity exists` is false: DO NOT invent fake emails/passwords and DO NOT fill the form! Either switch to a public actor tab via `switch_actor` if one is open and relevant to the goal, OR return `\"action\": \"done\"` with reason explaining that the {actor_role} account must be configured in Secrets & Clés first.\n\
-         2. NEVER use a placeholder (like `{{{{otp}}}}` or `{{{{totp}}}}`) unless it is explicitly listed in the allowed placeholders list above.\n\
-         3. NEVER click destructive buttons (delete/purge/revoke/logout) unless explicitly requested in the goal.\n\
-         4. NEVER repeat the exact same action on the same elementId if the page URL and text did not change in recent actions — choose a different next action, switch actor, or return `\"action\": \"done\"`.\n\
-         5. Prefer `fill` on empty inputs before `click` on submit buttons. If clicking a button requests an e-mail OTP code and `Docker dev OTP capture available` is true, set `\"waitForOtp\": true` so RedStage catches `{{{{otp}}}}` automatically.\n\
-         6. If the goal is achieved, or cannot be progressed further on these open screens, return `\"action\": \"done\"` with a clear French summary.\n\
+         1. ORIGIN LOCK: Stay strictly inside `{allowed_origin}`. If the goal mentions a URL on another port, IGNORE that URL and continue inside `{allowed_origin}`.\n\
+         2. If the current page is an authentication/login screen AND `Configured identity exists` is false: DO NOT invent fake emails/passwords and DO NOT fill the form! Either switch to another open actor tab via `switch_actor`, OR return `\"action\": \"done\"` explaining that the {actor_role} account must be configured in Secrets & Clés first.\n\
+         3. NEVER use a placeholder (like `{{{{otp}}}}` or `{{{{totp}}}}`) unless it is explicitly listed in the allowed placeholders list above.\n\
+         4. NEVER click destructive buttons (delete/purge/revoke/logout) unless explicitly requested in the goal.\n\
+         5. NEVER repeat the exact same action/coordinates twice without screen progress — try a different element/tab, scroll, or return `\"action\": \"done\"`.\n\
+         6. In DOM mode, prefer `fill` on empty inputs before `click` on submit buttons. If clicking a button requests an e-mail OTP code and `Docker dev OTP capture available` is true, set `\"waitForOtp\": true`.\n\
+         7. If the goal is achieved, or cannot be progressed further on `{allowed_origin}`, return `\"action\": \"done\"` with a clear French summary.\n\
          Return STRICTLY one valid JSON object (no markdown fences) with keys:\n\
-         {{\"action\":\"fill|click|select|scroll|goto|switch_actor|wait|done\",\"elementId\":null|int,\"label\":null|string,\"value\":null|string,\"submit\":false,\"url\":null|string,\"scrollY\":null|int,\"actorIndex\":null|int,\"waitForOtp\":false,\"reason\":\"short French explanation\"}}"
+         {{\"action\":\"fill|click|click_xy|type_text|select|scroll|goto|switch_actor|wait|done\",\"elementId\":null|int,\"clickX\":null|float,\"clickY\":null|float,\"label\":null|string,\"value\":null|string,\"submit\":false,\"url\":null|string,\"scrollY\":null|int,\"actorIndex\":null|int,\"waitForOtp\":false,\"reason\":\"short French explanation\"}}"
     );
 
-    let raw = invoke_agy_raw(&ai_prompt, creds).await?;
+    let add_dir = screenshot_path.and_then(|p| p.parent());
+    let raw = invoke_agy_with_dir(&ai_prompt, add_dir, creds).await?;
     let mut decision: BrowserActionDecision =
         serde_json::from_str(&raw).context("Décision Autopilot IA invalide")?;
     decision.action = decision.action.trim().to_lowercase();
+    if let Some(x) = decision.click_x {
+        decision.click_x = Some(x.clamp(0.01, 0.99));
+    }
+    if let Some(y) = decision.click_y {
+        decision.click_y = Some(y.clamp(0.01, 0.99));
+    }
     if decision.action == "goto"
         && let Some(ref u) = decision.url
     {

@@ -612,6 +612,52 @@ fn validate_stage_command(raw: &str) -> Option<String> {
     None
 }
 
+fn origin_of(raw_url: &str) -> Option<String> {
+    let parsed = raw_url.trim();
+    let (scheme, rest) = parsed.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{}://{}",
+        scheme.to_lowercase(),
+        authority.to_lowercase()
+    ))
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !clean.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for chunk in clean.chunks(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
+}
+
 async fn bridge(
     socket: &mut axum::extract::ws::WebSocket,
     options: Options,
@@ -623,6 +669,8 @@ async fn bridge(
     let target_arg = options.target_url.unwrap_or_default();
     let admin_arg = options.admin_url.unwrap_or_default();
     let has_admin_slot = !admin_arg.trim().is_empty();
+    let target_origin = origin_of(&target_arg).unwrap_or_default();
+    let admin_origin = origin_of(&admin_arg).unwrap_or_else(|| target_origin.clone());
     let mut child = tokio::process::Command::new("node")
         .args([
             "--experimental-strip-types",
@@ -771,6 +819,8 @@ async fn bridge(
                                         goal,
                                         max_steps,
                                         has_admin_slot,
+                                        target_origin.clone(),
+                                        admin_origin.clone(),
                                         recent_net_errors.clone(),
                                         auto_cmd_tx.clone(),
                                         ui_tx.clone(),
@@ -808,6 +858,8 @@ async fn run_autopilot_loop(
     goal: String,
     max_steps: usize,
     has_admin_slot: bool,
+    target_origin: String,
+    admin_origin: String,
     recent_net_errors: Arc<Mutex<Vec<String>>>,
     auto_cmd_tx: tokio::sync::mpsc::UnboundedSender<String>,
     ui_tx: tokio::sync::mpsc::UnboundedSender<String>,
@@ -891,7 +943,7 @@ async fn run_autopilot_loop(
                 }
             }
         }
-        let Some(dom) = dom_opt else { return };
+        let Some(mut dom) = dom_opt else { return };
 
         let actor_idx = dom.get("actor").and_then(Value::as_u64).unwrap_or(0) as usize;
         let actor_count = dom.get("actorCount").and_then(Value::as_u64).unwrap_or(1) as usize;
@@ -900,6 +952,24 @@ async fn run_autopilot_loop(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        let is_canvas_or_wasm = dom
+            .get("isCanvasOrWasm")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let screenshot_b64 = dom
+            .as_object_mut()
+            .and_then(|obj| obj.remove("screenshotBase64"))
+            .and_then(|v| v.as_str().map(str::to_string));
+
+        let is_admin = actor_idx == 0 && has_admin_slot;
+        let allowed_origin = if is_admin && !admin_origin.is_empty() {
+            admin_origin.clone()
+        } else if !target_origin.is_empty() {
+            target_origin.clone()
+        } else {
+            origin_of(&page_url).unwrap_or_default()
+        };
+
         let page_text_lower = dom
             .get("pageTextSummary")
             .and_then(Value::as_str)
@@ -916,7 +986,6 @@ async fn run_autopilot_loop(
             })
             .unwrap_or_default();
 
-        let is_admin = actor_idx == 0 && has_admin_slot;
         let actor_role = if is_admin { "admin" } else { "user" };
         let identity = if is_admin {
             all_identities.iter().find(|i| {
@@ -983,33 +1052,80 @@ async fn run_autopilot_loop(
 
         let net_errs = recent_net_errors.lock().await.clone();
 
+        // Prepare private temp screenshot file if Vision mode is active (Canvas / Compose Wasm / Flutter Web)
+        let vision_dir =
+            std::env::temp_dir().join(format!("redstage-vision-{}", std::process::id()));
+        let mut vision_file: Option<std::path::PathBuf> = None;
+        if is_canvas_or_wasm
+            && let Some(ref b64) = screenshot_b64
+            && let Some(bytes) = decode_base64(b64)
+            && std::fs::create_dir_all(&vision_dir).is_ok()
+        {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ =
+                    std::fs::set_permissions(&vision_dir, std::fs::Permissions::from_mode(0o700));
+            }
+            let file_path = vision_dir.join(format!("step-{step}.jpg"));
+            if std::fs::write(&file_path, &bytes).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &file_path,
+                        std::fs::Permissions::from_mode(0o600),
+                    );
+                }
+                vision_file = Some(file_path);
+            }
+        }
+        let pilot_mode = if vision_file.is_some() {
+            "vision"
+        } else {
+            "dom"
+        };
+
         let _ = ui_tx.send(
             json!({
                 "autopilot": {
                     "running": true,
+                    "mode": pilot_mode,
                     "step": step,
                     "maxSteps": max_steps,
-                    "status": format!("Étape {step}/{max_steps} · Décision IA (agy)…")
+                    "status": if vision_file.is_some() {
+                        format!("Étape {step}/{max_steps} · Vision IA (Wasm/Canvas)…")
+                    } else {
+                        format!("Étape {step}/{max_steps} · Décision IA (agy)…")
+                    }
                 }
             })
             .to_string(),
         );
 
-        let decision = match redstage_ai::decide_browser_action(
+        let decision_res = redstage_ai::decide_browser_action(
             &app.project,
             &goal,
             actor_role,
+            &allowed_origin,
             has_actor_identity,
             &actor_urls,
             &dom,
+            vision_file.as_deref(),
             &net_errs,
             &history,
             &placeholders,
             has_otp_capture,
             &creds,
         )
-        .await
-        {
+        .await;
+
+        // Always delete the temporary screenshot right after agy returns.
+        if let Some(ref p) = vision_file {
+            let _ = std::fs::remove_file(p);
+        }
+
+        let decision = match decision_res {
             Ok(d) => d,
             Err(err) => {
                 let msg = redstage_core::redact_inline(&err.to_string());
@@ -1027,10 +1143,16 @@ async fn run_autopilot_loop(
             decision.reason.clone()
         };
 
-        // Loop detection: stop cleanly if AI repeats the exact same action on the same page twice.
+        // Loop detection: stop cleanly if AI repeats the exact same action/coordinates on the same page twice.
         let sig = format!(
-            "{}|{}|{}|{:?}|{:?}",
-            actor_idx, page_url, decision.action, decision.element_id, decision.value
+            "{}|{}|{}|{:?}|{:?}|{:?}|{:?}",
+            actor_idx,
+            page_url,
+            decision.action,
+            decision.element_id,
+            decision.click_x.map(|v| (v * 100.0).round() as i32),
+            decision.click_y.map(|v| (v * 100.0).round() as i32),
+            decision.value
         );
         if decision.action != "done" && decision.action != "wait" {
             if last_action_sig.as_deref() == Some(sig.as_str()) {
@@ -1177,6 +1299,57 @@ async fn run_autopilot_loop(
                     let _ = auto_cmd_tx.send(cmd.to_string());
                 }
             }
+            "click_xy" => {
+                if let (Some(cx), Some(cy)) = (decision.click_x, decision.click_y) {
+                    let _ = app.events.send(format!(
+                        "[AUTOPILOT-VISION] Clic visuel ({:.2}, {:.2}) · {}",
+                        cx,
+                        cy,
+                        decision.label.as_deref().unwrap_or(&reason)
+                    ));
+                    let _ = auto_cmd_tx.send(json!({"cmd":"click","x":cx,"y":cy}).to_string());
+                }
+            }
+            "type_text" => {
+                let mut val = decision.value.clone().unwrap_or_default();
+                let mut masked = false;
+                if let Some(id) = identity {
+                    val = val.replace("{{identifier}}", &id.identifier);
+                    val = val.replace("{{email}}", &id.identifier);
+                    val = val.replace("{{label}}", &id.label);
+                    val = val.replace("{{username}}", &id.label);
+                    for (k, v) in &id.credentials {
+                        let tag = format!("{{{{cred.{k}}}}}");
+                        if val.contains(&tag) {
+                            val = val.replace(&tag, v);
+                            masked = true;
+                        }
+                    }
+                }
+                if let Some(otp) = captured_otp.as_deref()
+                    && val.contains("{{otp}}")
+                {
+                    val = val.replace("{{otp}}", otp);
+                    masked = true;
+                }
+                if val.contains("{{") && val.contains("}}") {
+                    let msg = format!(
+                        "Donnée manquante ({}) pour saisie clavier — vérifie `{actor_role}` dans Secrets & Clés.",
+                        redstage_core::redact_inline(&val)
+                    );
+                    let _ = ui_tx.send(
+                        json!({"autopilot":{"running":false,"needsIdentity":true,"error":msg}})
+                            .to_string(),
+                    );
+                    return;
+                }
+                let _ = app.events.send(format!(
+                    "[AUTOPILOT-VISION] Saisie clavier ({})",
+                    if masked { "***REDACTED***" } else { "texte" }
+                ));
+                let _ = auto_cmd_tx
+                    .send(json!({"cmd":"type","text":val,"submit":decision.submit}).to_string());
+            }
             "select" => {
                 if let (Some(el_id), Some(val)) = (decision.element_id, decision.value) {
                     let _ = auto_cmd_tx
@@ -1189,7 +1362,16 @@ async fn run_autopilot_loop(
             }
             "goto" => {
                 if let Some(u) = decision.url {
-                    let _ = auto_cmd_tx.send(json!({"cmd":"goto","url":u}).to_string());
+                    let dest_origin = origin_of(&u).unwrap_or_default();
+                    if !allowed_origin.is_empty() && dest_origin != allowed_origin {
+                        let msg = format!(
+                            "Origin Lock : navigation bloquée vers {u} (acteur `{actor_role}` confiné à {allowed_origin})."
+                        );
+                        let _ = app.events.send(format!("[AUTOPILOT] {msg}"));
+                        history.push(format!("Step {step}: BLOQUÉ — {msg}"));
+                    } else {
+                        let _ = auto_cmd_tx.send(json!({"cmd":"goto","url":u}).to_string());
+                    }
                 }
             }
             "switch_actor" => {

@@ -111,7 +111,7 @@ type PersistedStageState = {
 };
 
 function storageKey(stack: string) {
-  return `redstage.stage.v1.${stack || "default"}`;
+  return `redstage.stage.v2.${stack || "default"}`;
 }
 
 function readPersisted(stack: string): PersistedStageState {
@@ -208,6 +208,7 @@ export function Stage({
   );
   const [autopilot, setAutopilot] = useState<{
     running: boolean;
+    mode?: "dom" | "vision";
     step?: number;
     maxSteps?: number;
     status?: string;
@@ -352,13 +353,28 @@ export function Stage({
   }
 
   function resolveLiveGoalText(): string {
-    return (
+    const raw = (
       liveGoal.trim() ||
       aiMission?.liveGoal?.trim() ||
       aiPrompt.trim() ||
       aiMission?.summary ||
       "Explorer l'application locale, vérifier la navigation principale et les écrans visibles sans erreur."
     );
+    // Prevent stale references to adminUrl when running strictly in player/public mode.
+    if (!includeAdmin && adminUrl.trim() && adminUrl.trim() !== targetUrl.trim()) {
+      try {
+        const adminHost = new URL(adminUrl.trim()).host;
+        if (adminHost && raw.includes(adminHost)) {
+          return raw
+            .replaceAll(`http://${adminHost}/`, targetUrl.trim())
+            .replaceAll(`http://${adminHost}`, targetUrl.trim())
+            .replaceAll(adminHost, new URL(targetUrl.trim()).host);
+        }
+      } catch {
+        // ignore URL parse error
+      }
+    }
+    return raw;
   }
 
   function startAutopilot() {
@@ -1559,6 +1575,9 @@ export function Stage({
               role="status"
             >
               <Sparkles />
+              {autopilot.mode === "vision" && (
+                <span className="pillCat">Vision IA</span>
+              )}
               <span style={{ flex: 1 }}>
                 {autopilot.error || autopilot.status}
               </span>
