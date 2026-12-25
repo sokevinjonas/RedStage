@@ -10,10 +10,8 @@ const SECRETS_PATH: &str = ".redstage/secrets.json";
 #[derive(Deserialize, Serialize, Clone, Default, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredSecrets {
-    #[serde(default)]
-    pub gemini_api_key: Option<String>,
-    #[serde(default = "default_model")]
-    pub gemini_model: String,
+    #[serde(default = "default_agy_model")]
+    pub agy_model: String,
     #[serde(default)]
     pub persona_a_token: Option<String>,
     #[serde(default)]
@@ -24,18 +22,16 @@ pub struct StoredSecrets {
     pub dev_totp_secret: Option<String>,
 }
 
-fn default_model() -> String {
-    "gemini-2.5-flash".into()
+fn default_agy_model() -> String {
+    "gemini-helium-low".into()
 }
 
 #[derive(Deserialize, Default, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct SecretsUpdate {
+    #[serde(default)]
+    pub agy_model: Option<String>,
     /// `Some("")` clears the stored secret; `None` leaves it unchanged.
-    #[serde(default)]
-    pub gemini_api_key: Option<String>,
-    #[serde(default)]
-    pub gemini_model: Option<String>,
     #[serde(default)]
     pub persona_a_token: Option<String>,
     #[serde(default)]
@@ -49,112 +45,68 @@ pub struct SecretsUpdate {
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct SecretsStatus {
-    pub gemini_api_configured: bool,
-    pub gemini_api_source: String,
-    pub gemini_api_hint: Option<String>,
-    pub gemini_model: String,
-    pub gemini_cli_installed: bool,
-    pub gemini_cli_authenticated: bool,
-    pub gemini_cli_account_hint: Option<String>,
-    pub gemini_cli_path: Option<String>,
+    pub agy_installed: bool,
+    pub agy_authenticated: bool,
+    pub agy_path: Option<String>,
+    pub agy_model: String,
     pub persona_a_configured: bool,
     pub persona_b_configured: bool,
     pub admin_token_configured: bool,
     pub dev_totp_configured: bool,
 }
 
-fn mask_hint(secret: &str) -> String {
-    let trimmed = secret.trim();
-    let chars: Vec<char> = trimmed.chars().collect();
-    if chars.len() <= 8 {
-        "••••".into()
-    } else {
-        let head: String = chars[..4].iter().collect();
-        let tail: String = chars[chars.len() - 4..].iter().collect();
-        format!("{head}…{tail}")
+fn find_agy_binary() -> Option<String> {
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let candidate = dir.join("agy");
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().to_string());
+            }
+        }
     }
-}
-
-fn mask_email(email: &str) -> String {
-    if let Some((user, domain)) = email.split_once('@') {
-        let prefix: String = user.chars().take(2).collect();
-        format!("{prefix}***@{domain}")
-    } else {
-        "compte connecté".into()
-    }
-}
-
-fn find_in_path(bin: &str) -> Option<String> {
-    let path_var = env::var_os("PATH")?;
-    for dir in env::split_paths(&path_var) {
-        let candidate = dir.join(bin);
-        if candidate.is_file() {
-            return Some(candidate.to_string_lossy().to_string());
+    if let Some(home) = env::var_os("HOME") {
+        let base = PathBuf::from(home);
+        for rel in [".local/bin/agy", ".gemini/bin/agy"] {
+            let candidate = base.join(rel);
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().to_string());
+            }
         }
     }
     None
 }
 
-fn inspect_gemini_cli_auth() -> (bool, Option<String>) {
+fn inspect_agy_auth() -> bool {
     let Some(home) = env::var_os("HOME") else {
-        return (false, None);
+        return false;
     };
-    let gemini_dir = PathBuf::from(home).join(".gemini");
-    let oauth_creds = gemini_dir.join("oauth_creds.json");
-    let accounts_file = gemini_dir.join("google_accounts.json");
-
-    let active_email = fs::read_to_string(&accounts_file)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|v| v.get("active").and_then(|a| a.as_str()).map(str::to_string))
-        .filter(|s| !s.trim().is_empty());
-
-    let has_oauth = oauth_creds
-        .metadata()
-        .map(|m| m.is_file() && m.len() > 20)
-        .unwrap_or(false);
-
-    if has_oauth || active_email.is_some() {
-        (true, active_email.map(|e| mask_email(&e)))
-    } else {
-        (false, None)
-    }
+    let base = PathBuf::from(home).join(".gemini");
+    let markers = [
+        base.join("antigravity-cli/settings.json"),
+        base.join("antigravity-cli/installation_id"),
+        base.join("antigravity-cli/conversation_summaries.db"),
+        base.join("antigravity/user_settings.pb"),
+    ];
+    markers.iter().any(|p| p.is_file())
 }
 
 pub fn load_secrets_sync() -> StoredSecrets {
     let path = Path::new(SECRETS_PATH);
     let Ok(raw) = fs::read_to_string(path) else {
         return StoredSecrets {
-            gemini_model: default_model(),
+            agy_model: default_agy_model(),
             ..Default::default()
         };
     };
     let mut parsed =
         serde_json::from_str::<StoredSecrets>(&raw).unwrap_or_else(|_| StoredSecrets {
-            gemini_model: default_model(),
+            agy_model: default_agy_model(),
             ..Default::default()
         });
-    if parsed.gemini_model.trim().is_empty() {
-        parsed.gemini_model = default_model();
+    if parsed.agy_model.trim().is_empty() {
+        parsed.agy_model = default_agy_model();
     }
     parsed
-}
-
-pub fn effective_gemini_api_key(stored: &StoredSecrets) -> Option<(String, &'static str)> {
-    if let Some(k) = stored
-        .gemini_api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Some((k.to_string(), "vault"));
-    }
-    if let Ok(env_k) = env::var("GEMINI_API_KEY")
-        && !env_k.trim().is_empty()
-    {
-        return Some((env_k.trim().to_string(), "env"));
-    }
-    None
 }
 
 pub async fn load_secrets() -> StoredSecrets {
@@ -166,26 +118,14 @@ pub async fn load_secrets() -> StoredSecrets {
 pub async fn get_secrets_status() -> SecretsStatus {
     tokio::task::spawn_blocking(|| {
         let stored = load_secrets_sync();
-        let (api_ok, api_src, api_hint) = match effective_gemini_api_key(&stored) {
-            Some((k, src)) => (true, src.to_string(), Some(mask_hint(&k))),
-            None => (false, "none".to_string(), None),
-        };
-        let cli_path = find_in_path("gemini");
-        let cli_installed = cli_path.is_some();
-        let (cli_auth, cli_hint) = if cli_installed {
-            inspect_gemini_cli_auth()
-        } else {
-            (false, None)
-        };
+        let agy_path = find_agy_binary();
+        let agy_installed = agy_path.is_some();
+        let agy_authenticated = agy_installed && inspect_agy_auth();
         SecretsStatus {
-            gemini_api_configured: api_ok,
-            gemini_api_source: api_src,
-            gemini_api_hint: api_hint,
-            gemini_model: stored.gemini_model,
-            gemini_cli_installed: cli_installed,
-            gemini_cli_authenticated: cli_auth,
-            gemini_cli_account_hint: cli_hint,
-            gemini_cli_path: cli_path,
+            agy_installed,
+            agy_authenticated,
+            agy_path,
+            agy_model: stored.agy_model,
             persona_a_configured: stored
                 .persona_a_token
                 .as_deref()
@@ -206,14 +146,10 @@ pub async fn get_secrets_status() -> SecretsStatus {
     })
     .await
     .unwrap_or_else(|_| SecretsStatus {
-        gemini_api_configured: false,
-        gemini_api_source: "none".into(),
-        gemini_api_hint: None,
-        gemini_model: default_model(),
-        gemini_cli_installed: false,
-        gemini_cli_authenticated: false,
-        gemini_cli_account_hint: None,
-        gemini_cli_path: None,
+        agy_installed: false,
+        agy_authenticated: false,
+        agy_path: None,
+        agy_model: default_agy_model(),
         persona_a_configured: false,
         persona_b_configured: false,
         admin_token_configured: false,
@@ -235,15 +171,14 @@ fn apply_opt(slot: &mut Option<String>, incoming: Option<String>) {
 pub async fn update_secrets(patch: SecretsUpdate) -> Result<SecretsStatus> {
     tokio::task::spawn_blocking(move || -> Result<()> {
         let mut current = load_secrets_sync();
-        apply_opt(&mut current.gemini_api_key, patch.gemini_api_key);
-        if let Some(m) = patch.gemini_model {
+        if let Some(m) = patch.agy_model {
             let trimmed = m.trim();
             if !trimmed.is_empty()
                 && trimmed
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c))
             {
-                current.gemini_model = trimmed.to_string();
+                current.agy_model = trimmed.to_string();
             }
         }
         apply_opt(&mut current.persona_a_token, patch.persona_a_token);

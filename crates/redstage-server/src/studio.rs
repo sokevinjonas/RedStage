@@ -43,9 +43,7 @@ pub struct AiDiagnoseRequest {
 #[serde(rename_all = "camelCase")]
 pub struct SecretsUpdateRequest {
     #[serde(default)]
-    pub gemini_api_key: Option<String>,
-    #[serde(default)]
-    pub gemini_model: Option<String>,
+    pub agy_model: Option<String>,
     #[serde(default)]
     pub persona_a_token: Option<String>,
     #[serde(default)]
@@ -56,20 +54,19 @@ pub struct SecretsUpdateRequest {
     pub dev_totp_secret: Option<String>,
 }
 
-#[derive(Deserialize, ToSchema)]
+#[derive(Deserialize, Default, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TestAiRequest {
+    #[serde(default = "default_ai_provider")]
     pub provider: String,
 }
 
 async fn load_ai_credentials() -> redstage_ai::AiCredentials {
-    let stored = redstage_store::load_secrets().await;
     let status = redstage_store::get_secrets_status().await;
-    let api_key = redstage_store::effective_gemini_api_key(&stored).map(|(k, _)| k);
     redstage_ai::AiCredentials {
-        gemini_api_key: api_key,
-        gemini_model: Some(stored.gemini_model),
-        cli_authenticated: status.gemini_cli_installed && status.gemini_cli_authenticated,
+        agy_path: status.agy_path,
+        agy_model: status.agy_model,
+        agy_authenticated: status.agy_installed && status.agy_authenticated,
     }
 }
 
@@ -77,8 +74,10 @@ fn map_ai_error(err: anyhow::Error) -> (StatusCode, Json<Value>) {
     let raw = err.to_string();
     if let Some(rest) = raw.strip_prefix("AUTH_REQUIRED:") {
         let mut parts = rest.splitn(2, ':');
-        let provider = parts.next().unwrap_or("gemini-cli");
-        let message = parts.next().unwrap_or("Authentification IA requise");
+        let provider = parts.next().unwrap_or("agy");
+        let message = parts
+            .next()
+            .unwrap_or("Connexion Antigravity (agy) requise");
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({
@@ -114,8 +113,7 @@ pub async fn secrets_update(
     Json(req): Json<SecretsUpdateRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let patch = redstage_store::SecretsUpdate {
-        gemini_api_key: req.gemini_api_key,
-        gemini_model: req.gemini_model,
+        agy_model: req.agy_model,
         persona_a_token: req.persona_a_token,
         persona_b_token: req.persona_b_token,
         admin_token: req.admin_token,
@@ -143,8 +141,14 @@ pub async fn secrets_test_ai(
     State(app): State<App>,
     Json(req): Json<TestAiRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !matches!(req.provider.as_str(), "" | "agy" | "agy-cli") {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "error": "Seul le moteur Antigravity (agy) est actif." })),
+        ));
+    }
     let creds = load_ai_credentials().await;
-    match redstage_ai::test_provider_connection(&req.provider, &creds).await {
+    match redstage_ai::test_provider_connection(&creds).await {
         Ok(message) => {
             let _ = app.events.send(format!("[AI-TEST] {message}"));
             Ok(Json(json!({ "ok": true, "message": message })))
@@ -154,7 +158,7 @@ pub async fn secrets_test_ai(
 }
 
 fn default_ai_provider() -> String {
-    "gemini-cli".into()
+    "agy".into()
 }
 
 #[utoipa::path(
@@ -286,7 +290,8 @@ pub async fn plan(
     State(app): State<App>,
     Json(request): Json<Mission>,
 ) -> Result<Json<Value>, StatusCode> {
-    let plan = redstage_ai::compile(&app.project, &request.provider, &request.prompt)
+    let creds = load_ai_credentials().await;
+    let plan = redstage_ai::compile(&app.project, &request.provider, &request.prompt, &creds)
         .await
         .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
     let _ = app.events.send(format!(

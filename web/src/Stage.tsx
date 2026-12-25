@@ -105,15 +105,9 @@ export function Stage({
   running: boolean;
   onOpenSecrets: () => void;
 }) {
-  // Real AI Director state (ONLY real Gemini engines: gemini-cli or gemini-api — ZERO fake local mode)
-  const [aiProvider, setAiProvider] = useState<"gemini-cli" | "gemini-api">(
-    "gemini-cli",
-  );
+  // Real AI Director state — powered 100% by Antigravity CLI (agy · Compte Google / Google One)
   const [secretsStatus, setSecretsStatus] = useState<SecretsStatus>();
-  const [aiModalProvider, setAiModalProvider] = useState<
-    "gemini-cli" | "gemini-api" | null
-  >(null);
-  const [modalKeyInput, setModalKeyInput] = useState("");
+  const [showAuthModal, setShowAuthModal] = useState(false);
   const [modalBusy, setModalBusy] = useState(false);
   const [modalError, setModalError] = useState("");
   const [copiedCmd, setCopiedCmd] = useState("");
@@ -171,95 +165,47 @@ export function Stage({
   }
 
   useEffect(() => {
-    refreshAiStatus().then((st) => {
-      if (!st) return;
-      // Pick whichever real Gemini provider is already ready, otherwise default to gemini-cli
-      if (st.geminiApiConfigured && !st.geminiCliAuthenticated) {
-        setAiProvider("gemini-api");
-      }
-    });
+    refreshAiStatus();
   }, []);
 
-  function isProviderReady(
-    prov: "gemini-cli" | "gemini-api",
-    st = secretsStatus,
-  ): boolean {
-    if (!st) return false;
-    return prov === "gemini-api"
-      ? st.geminiApiConfigured
-      : st.geminiCliInstalled && st.geminiCliAuthenticated;
+  // Auto-detect Google login completion while the modal is open
+  useEffect(() => {
+    if (!showAuthModal) return;
+    const timer = window.setInterval(async () => {
+      const fresh = await refreshAiStatus();
+      if (fresh?.agyInstalled && fresh?.agyAuthenticated) {
+        setShowAuthModal(false);
+        setMessage("Compte Google connecté via Antigravity (agy) !");
+      }
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [showAuthModal]);
+
+  function isAgyReady(st = secretsStatus): boolean {
+    return Boolean(st?.agyInstalled && st?.agyAuthenticated);
   }
 
-  async function ensureProviderReady(
-    prov: "gemini-cli" | "gemini-api",
-  ): Promise<boolean> {
+  async function ensureAgyReady(): Promise<boolean> {
     const fresh = (await refreshAiStatus()) ?? secretsStatus;
-    if (isProviderReady(prov, fresh)) return true;
+    if (isAgyReady(fresh)) return true;
     setModalError("");
-    setModalKeyInput("");
-    setAiModalProvider(prov);
+    setShowAuthModal(true);
     return false;
   }
 
-  async function handleProviderChange(next: "gemini-cli" | "gemini-api") {
-    setAiProvider(next);
-    const fresh = await refreshAiStatus();
-    if (!isProviderReady(next, fresh)) {
-      setModalError("");
-      setModalKeyInput("");
-      setAiModalProvider(next);
-    }
-  }
-
-  async function saveKeyFromModal(e: React.FormEvent) {
-    e.preventDefault();
-    if (!modalKeyInput.trim()) return;
-    setModalBusy(true);
-    setModalError("");
-    try {
-      const saveRes = await fetch("/api/secrets", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ geminiApiKey: modalKeyInput.trim() }),
-      });
-      if (!saveRes.ok) {
-        setModalError("Impossible d'enregistrer la clé dans le coffre local.");
-        return;
-      }
-      const testRes = await fetch("/api/secrets/test-ai", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ provider: "gemini-api" }),
-      });
-      const testData = await testRes.json();
-      await refreshAiStatus();
-      if (!testRes.ok) {
-        setModalError(testData.error || "Clé API rejetée par Google Gemini.");
-        return;
-      }
-      setModalKeyInput("");
-      setAiModalProvider(null);
-      setMessage("Clé Gemini API vérifiée et enregistrée !");
-    } catch {
-      setModalError("Erreur réseau lors de la vérification.");
-    } finally {
-      setModalBusy(false);
-    }
-  }
-
-  async function recheckCliFromModal() {
+  async function recheckAgyFromModal() {
     setModalBusy(true);
     setModalError("");
     const fresh = await refreshAiStatus();
     setModalBusy(false);
-    if (fresh?.geminiCliInstalled && fresh?.geminiCliAuthenticated) {
-      setAiModalProvider(null);
-      setMessage("Compte Google connecté via Gemini CLI !");
+    if (fresh?.agyInstalled && fresh?.agyAuthenticated) {
+      setShowAuthModal(false);
+      setMessage("Compte Google connecté via Antigravity (agy) !");
     } else {
       setModalError(
-        fresh?.geminiCliInstalled
-          ? "Aucune session Google active détectée dans ~/.gemini/. Lance `gemini` dans un terminal puis connecte-toi."
-          : "Le binaire `gemini` n'est pas encore installé dans le PATH.",
+        fresh?.agyInstalled
+          ? "Aucune session Antigravity active détectée. Lance `agy` dans un terminal et choisis Continue with Google."
+          : "Le binaire `agy` n'est pas encore installé sur ce poste.",
       );
     }
   }
@@ -275,22 +221,24 @@ export function Stage({
   }
 
   async function loadAiSuggestions() {
-    if (!(await ensureProviderReady(aiProvider))) return;
+    if (!(await ensureAgyReady())) return;
     setAiBusy(true);
     setMessage("");
     try {
       const res = await fetch("/api/ai/suggest", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ stack, provider: aiProvider }),
+        body: JSON.stringify({ stack, provider: "agy" }),
       });
       const data = await res.json();
       if (res.status === 401 && data.code === "AI_AUTH_REQUIRED") {
-        setAiModalProvider(aiProvider);
+        setShowAuthModal(true);
         return;
       }
       if (!res.ok) {
-        setMessage(data.error || "Impossible de générer les suggestions Gemini.");
+        setMessage(
+          data.error || "Impossible de générer les suggestions Antigravity.",
+        );
         return;
       }
       setAiSuggestions(data.suggestions ?? []);
@@ -304,18 +252,18 @@ export function Stage({
   async function generateActionPlan(overridePrompt?: string) {
     const text = (overridePrompt ?? aiPrompt).trim();
     if (!text) return;
-    if (!(await ensureProviderReady(aiProvider))) return;
+    if (!(await ensureAgyReady())) return;
     setAiBusy(true);
     setMessage("");
     try {
       const res = await fetch("/api/ai/compile", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ stack, provider: aiProvider, prompt: text }),
+        body: JSON.stringify({ stack, provider: "agy", prompt: text }),
       });
       const data = await res.json();
       if (res.status === 401 && data.code === "AI_AUTH_REQUIRED") {
-        setAiModalProvider(aiProvider);
+        setShowAuthModal(true);
         return;
       }
       if (!res.ok) {
@@ -354,7 +302,7 @@ export function Stage({
   }
 
   async function runAiDiagnosis() {
-    if (!(await ensureProviderReady(aiProvider))) return;
+    if (!(await ensureAgyReady())) return;
     const errSummary =
       consoleLogs[0]?.text ||
       network.find((n) => n.status >= 400 || n.flag !== "OK")?.path ||
@@ -365,7 +313,7 @@ export function Stage({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          provider: aiProvider,
+          provider: "agy",
           errorText: errSummary,
           dockerLogs: logs.slice(-10),
           targetUrl: current?.url || targetUrl,
@@ -373,7 +321,7 @@ export function Stage({
       });
       const data = await res.json();
       if (res.status === 401 && data.code === "AI_AUTH_REQUIRED") {
-        setAiModalProvider(aiProvider);
+        setShowAuthModal(true);
         return;
       }
       if (res.ok) setAiDiagnosis(data);
@@ -520,193 +468,105 @@ export function Stage({
     }
   }
 
-  const readyNow = isProviderReady(aiProvider);
+  const readyNow = isAgyReady();
 
   return (
     <>
-      {/* AI CONNECTION MODAL (Opaque, 100% flat) */}
-      {aiModalProvider && (
+      {/* AI CONNECTION MODAL (Opaque, 100% flat — Antigravity CLI agy) */}
+      {showAuthModal && (
         <div
           className="modalBackdrop"
           role="dialog"
           aria-modal="true"
-          aria-label="Configuration connexion IA Gemini"
+          aria-label="Connexion Antigravity requise"
         >
           <article className="modalCard">
             <div className="dockerHeader" style={{ marginBottom: 10 }}>
               <div>
                 <h2>
-                  <KeyRound />
-                  {aiModalProvider === "gemini-api"
-                    ? "Clé Gemini API requise"
-                    : "Connexion Compte Google / Google One requise"}
+                  <KeyRound /> Connexion Compte Google / Google One requise
                 </h2>
                 <p>
-                  {aiModalProvider === "gemini-api"
-                    ? "Aucune clé GEMINI_API_KEY n'est configurée pour utiliser Gemini API."
-                    : "Gemini CLI doit être authentifié avec ton compte Google / Google One."}
+                  Antigravity CLI (<code>agy</code>) doit être authentifié avec
+                  ton compte Google pour générer des plans IA.
                 </p>
               </div>
               <button
                 type="button"
                 className="miniBtn"
                 aria-label="Fermer"
-                onClick={() => setAiModalProvider(null)}
+                onClick={() => setShowAuthModal(false)}
               >
                 <X />
               </button>
             </div>
 
-            {aiModalProvider === "gemini-api" ? (
-              <form className="pocPanel" onSubmit={saveKeyFromModal}>
-                <label style={{ marginTop: 0 }}>
-                  Coller votre clé Gemini API (Google AI Studio)
-                  <input
-                    type="password"
-                    required
-                    autoFocus
-                    value={modalKeyInput}
-                    placeholder="AIza..."
-                    onChange={(e) => setModalKeyInput(e.target.value)}
-                  />
-                </label>
-                <p>
-                  Tu peux générer une clé gratuitement sur{" "}
-                  <a
-                    href="https://aistudio.google.com/apikey"
-                    target="_blank"
-                    rel="noreferrer"
+            <div className="pocPanel">
+              <section>
+                <strong>État sur ta machine</strong>
+                <code>
+                  Binaire agy :{" "}
+                  {secretsStatus?.agyInstalled
+                    ? `Installé (${secretsStatus.agyPath ?? "OK"})`
+                    : "Non installé"}
+                </code>
+                <code>
+                  Session Antigravity :{" "}
+                  {secretsStatus?.agyAuthenticated
+                    ? "Connecté"
+                    : "Non authentifié"}
+                </code>
+              </section>
+
+              <section>
+                <div className="pocHead">
+                  <strong>
+                    Connecte ton compte Google / Google One dans un terminal
+                  </strong>
+                  <button
+                    type="button"
+                    className="miniBtn"
+                    onClick={() => copyModalCmd("agy")}
                   >
-                    aistudio.google.com/apikey ↗
-                  </a>
-                  . Elle sera sauvegardée uniquement en local (<code>.redstage/secrets.json</code>,
-                  droits <code>0600</code>).
+                    {copiedCmd === "agy" ? <Check /> : <Copy />}
+                    Copier
+                  </button>
+                </div>
+                <p style={{ marginTop: 4 }}>
+                  Lance <code>agy</code> dans un terminal, sélectionne{" "}
+                  <strong>Continue with Google</strong>, termine la connexion
+                  dans le navigateur — RedStage détectera ta session
+                  automatiquement.
                 </p>
-                {modalError && (
-                  <p role="alert" className="failed" style={{ fontWeight: 600 }}>
-                    {modalError}
-                  </p>
-                )}
-                <div className="headActions">
-                  <button
-                    type="submit"
-                    className="primary"
-                    disabled={modalBusy || !modalKeyInput.trim()}
-                  >
-                    {modalBusy ? "Vérification…" : "Enregistrer & Tester"}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAiModalProvider(null);
-                      onOpenSecrets();
-                    }}
-                  >
-                    Ouvrir Secrets & Clés
-                  </button>
-                </div>
-              </form>
-            ) : (
-              <div className="pocPanel">
-                <section>
-                  <strong>État sur ta machine</strong>
-                  <code>
-                    Binaire gemini :{" "}
-                    {secretsStatus?.geminiCliInstalled
-                      ? `Installé (${secretsStatus.geminiCliPath ?? "OK"})`
-                      : "Non installé"}
-                  </code>
-                  <code>
-                    Compte Google OAuth (~/.gemini/) :{" "}
-                    {secretsStatus?.geminiCliAuthenticated
-                      ? "Connecté"
-                      : "Non authentifié"}
-                  </code>
-                </section>
+              </section>
 
-                {!secretsStatus?.geminiCliInstalled && (
-                  <section>
-                    <div className="pocHead">
-                      <strong>1. Installer Gemini CLI</strong>
-                      <button
-                        type="button"
-                        className="miniBtn"
-                        onClick={() =>
-                          copyModalCmd("npm install -g @google/gemini-cli")
-                        }
-                      >
-                        {copiedCmd === "npm install -g @google/gemini-cli" ? (
-                          <Check />
-                        ) : (
-                          <Copy />
-                        )}
-                        Copier
-                      </button>
-                    </div>
-                    <code>npm install -g @google/gemini-cli</code>
-                  </section>
-                )}
+              {modalError && (
+                <p role="alert" className="failed" style={{ fontWeight: 600 }}>
+                  {modalError}
+                </p>
+              )}
 
-                <section>
-                  <div className="pocHead">
-                    <strong>
-                      Connecte ton compte Google / Google One dans un terminal
-                    </strong>
-                    <button
-                      type="button"
-                      className="miniBtn"
-                      onClick={() => copyModalCmd("gemini")}
-                    >
-                      {copiedCmd === "gemini" ? <Check /> : <Copy />}
-                      Copier
-                    </button>
-                  </div>
-                  <p style={{ marginTop: 4 }}>
-                    Lance <code>gemini</code> dans un terminal, sélectionne{" "}
-                    <strong>Login with Google</strong>, termine la connexion dans le
-                    navigateur, puis clique ci-dessous sur{" "}
-                    <strong>Vérifier ma connexion</strong>.
-                  </p>
-                </section>
-
-                {modalError && (
-                  <p role="alert" className="failed" style={{ fontWeight: 600 }}>
-                    {modalError}
-                  </p>
-                )}
-
-                <div className="headActions">
-                  <button
-                    type="button"
-                    className="primary"
-                    disabled={modalBusy}
-                    onClick={recheckCliFromModal}
-                  >
-                    <RefreshCw />
-                    {modalBusy ? "Vérification…" : "Vérifier ma connexion"}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAiModalProvider("gemini-api");
-                      setAiProvider("gemini-api");
-                      setModalError("");
-                    }}
-                  >
-                    Utiliser une clé Gemini API à la place
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAiModalProvider(null);
-                      onOpenSecrets();
-                    }}
-                  >
-                    Ouvrir Secrets & Clés
-                  </button>
-                </div>
+              <div className="headActions">
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={modalBusy}
+                  onClick={recheckAgyFromModal}
+                >
+                  <RefreshCw />
+                  {modalBusy ? "Vérification…" : "Vérifier ma connexion"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowAuthModal(false);
+                    onOpenSecrets();
+                  }}
+                >
+                  Ouvrir Secrets & Clés
+                </button>
               </div>
-            )}
+            </div>
           </article>
         </div>
       )}
@@ -718,37 +578,20 @@ export function Stage({
             <span className="badge badge-race">
               <Sparkles /> AI Director ({stack})
             </span>
-            <select
-              aria-label="Moteur IA Gemini"
-              value={aiProvider}
-              disabled={aiBusy}
-              onChange={(e) =>
-                handleProviderChange(
-                  e.target.value as "gemini-cli" | "gemini-api",
-                )
-              }
-            >
-              <option value="gemini-cli">
-                Gemini · Compte Google / Google One (CLI)
-              </option>
-              <option value="gemini-api">Gemini · Clé API (AI Studio)</option>
-            </select>
             <em className={readyNow ? "" : "errBadge"}>
               {readyNow
-                ? aiProvider === "gemini-api"
-                  ? `API prête (${secretsStatus?.geminiApiHint ?? "OK"})`
-                  : `Connecté (${secretsStatus?.geminiCliAccountHint ?? "Google"})`
-                : "Configuration requise"}
+                ? `Antigravity · Compte Google (${secretsStatus?.agyModel ?? "gemini-helium-low"})`
+                : "Connexion Antigravity (agy) requise"}
             </em>
-            {!readyNow && (
-              <button
-                type="button"
-                className="miniBtn"
-                onClick={() => setAiModalProvider(aiProvider)}
-              >
-                <KeyRound /> Configurer
-              </button>
-            )}
+            <button
+              type="button"
+              className="miniBtn"
+              onClick={() =>
+                readyNow ? onOpenSecrets() : setShowAuthModal(true)
+              }
+            >
+              <KeyRound /> {readyNow ? "Modèle & Connexion" : "Configurer"}
+            </button>
             <button
               type="button"
               disabled={aiBusy}
@@ -773,8 +616,8 @@ export function Stage({
 
           <div className="toolbar">
             <small>
-              L’IA analyse ton projet ({stack}) sans aucun secret et prépare un
-              plan d’étapes vérifiable avant exécution.
+              L’IA Antigravity analyse ton projet ({stack}) sans aucun secret et
+              prépare un plan d’étapes vérifiable avant exécution.
             </small>
             <button
               type="button"
@@ -784,7 +627,9 @@ export function Stage({
               style={{ marginInlineStart: "auto" }}
             >
               <Sparkles />
-              {aiBusy ? "Génération par Gemini…" : "Générer le plan d’actions"}
+              {aiBusy
+                ? "Génération en cours (~20 s)…"
+                : "Générer le plan d’actions"}
             </button>
           </div>
 

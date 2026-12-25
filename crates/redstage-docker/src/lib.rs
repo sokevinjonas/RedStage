@@ -260,6 +260,12 @@ pub async fn watch(name: String, events: tokio::sync::broadcast::Sender<String>)
     while let Some(line) = logs.next().await {
         let raw = line?.to_string();
         let text = raw.to_lowercase();
+        if text.contains("[system]")
+            || text.contains("database system is ready")
+            || text.contains("postgresql init process")
+        {
+            continue;
+        }
         let category = if text.contains("otp") {
             "OTP dev détecté (masqué)".to_string()
         } else if text.contains("500") || text.contains("exceptionshandler") {
@@ -270,7 +276,12 @@ pub async fn watch(name: String, events: tokio::sync::broadcast::Sender<String>)
                     .take(140)
                     .collect::<String>()
             )
-        } else if text.contains("sql") || text.contains("error:") {
+        } else if text.contains("queryfailederror")
+            || text.contains("syntax error")
+            || text.contains("sqlstate")
+            || text.contains("error:")
+            || text.contains("fatal:")
+        {
             format!(
                 "Erreur SQL/runtime · {}",
                 redstage_core::redact_inline(raw.trim())

@@ -11,14 +11,10 @@ import {
 } from "lucide-react";
 
 export type SecretsStatus = {
-  geminiApiConfigured: boolean;
-  geminiApiSource: string;
-  geminiApiHint: string | null;
-  geminiModel: string;
-  geminiCliInstalled: boolean;
-  geminiCliAuthenticated: boolean;
-  geminiCliAccountHint: string | null;
-  geminiCliPath: string | null;
+  agyInstalled: boolean;
+  agyAuthenticated: boolean;
+  agyPath: string | null;
+  agyModel: string;
   personaAConfigured: boolean;
   personaBConfigured: boolean;
   adminTokenConfigured: boolean;
@@ -27,8 +23,7 @@ export type SecretsStatus = {
 
 export function Secrets() {
   const [status, setStatus] = useState<SecretsStatus>();
-  const [apiKey, setApiKey] = useState("");
-  const [model, setModel] = useState("gemini-2.5-flash");
+  const [model, setModel] = useState("gemini-helium-low");
   const [personaA, setPersonaA] = useState("");
   const [personaB, setPersonaB] = useState("");
   const [adminToken, setAdminToken] = useState("");
@@ -46,7 +41,7 @@ export function Secrets() {
       if (!res.ok) throw Error();
       const data: SecretsStatus = await res.json();
       setStatus(data);
-      setModel(data.geminiModel || "gemini-2.5-flash");
+      setModel(data.agyModel || "gemini-helium-low");
     } catch {
       setError("Impossible de charger l'état du coffre local.");
     } finally {
@@ -74,8 +69,9 @@ export function Secrets() {
         return;
       }
       setStatus(data);
-      setFeedback(label + " enregistré dans .redstage/secrets.json (droits 0600).");
-      if ("geminiApiKey" in patch) setApiKey("");
+      setFeedback(
+        label + " enregistré dans .redstage/secrets.json (droits 0600).",
+      );
       if ("personaAToken" in patch) setPersonaA("");
       if ("personaBToken" in patch) setPersonaB("");
       if ("adminToken" in patch) setAdminToken("");
@@ -87,25 +83,25 @@ export function Secrets() {
     }
   }
 
-  async function testProvider(provider: "gemini-api" | "gemini-cli") {
-    setBusy("test-" + provider);
+  async function testAgy() {
+    setBusy("test-agy");
     setFeedback("");
     setError("");
     try {
       const res = await fetch("/api/secrets/test-ai", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ provider }),
+        body: JSON.stringify({ provider: "agy" }),
       });
       const data = await res.json();
       if (!res.ok) {
-        setError(data.error || "Test de connexion IA échoué.");
+        setError(data.error || "Test Antigravity (agy) échoué.");
       } else {
-        setFeedback(data.message || "Connexion IA validée !");
+        setFeedback(data.message || "Connexion Antigravity validée !");
         await refresh();
       }
     } catch {
-      setError("Erreur réseau lors du test IA.");
+      setError("Erreur réseau lors du test Antigravity.");
     } finally {
       setBusy("");
     }
@@ -121,12 +117,14 @@ export function Secrets() {
     }
   }
 
+  const agyReady = Boolean(status?.agyInstalled && status?.agyAuthenticated);
+
   return (
     <>
       <article className="pentestHeader">
         <div className="toolbar">
           <h2>
-            <KeyRound /> Coffre local · Secrets & Connexions IA
+            <KeyRound /> Coffre local · Connexion Google (Antigravity) & Jetons
           </h2>
           <em className="scopePill">
             <LockKeyhole /> Stockage local 0600 · Jamais exposé en clair
@@ -142,205 +140,168 @@ export function Secrets() {
           </button>
         </div>
         <p style={{ marginTop: 8 }}>
-          Configure ici tes connexions <strong>Gemini (Clé API ou Compte Google / Google One)</strong>{" "}
-          et tes jetons de personas de test. Les valeurs sont enregistrées uniquement sur ta machine
-          dans <code>.redstage/secrets.json</code> (ignoré par Git).
+          RedStage pilote ton abonnement{" "}
+          <strong>Google / Google One via Antigravity CLI (<code>agy</code>)</strong>{" "}
+          sans aucune clé API à gérer. Tes jetons locaux de personas sont
+          enregistrés uniquement sur ta machine dans{" "}
+          <code>.redstage/secrets.json</code> (ignoré par Git).
         </p>
         {feedback && (
-          <p role="status" className="success" style={{ marginTop: 8, fontWeight: 600 }}>
+          <p
+            role="status"
+            className="success"
+            style={{ marginTop: 8, fontWeight: 600 }}
+          >
             {feedback}
           </p>
         )}
         {error && (
-          <p role="alert" className="failed" style={{ marginTop: 8, fontWeight: 600 }}>
+          <p
+            role="alert"
+            className="failed"
+            style={{ marginTop: 8, fontWeight: 600 }}
+          >
             {error}
           </p>
         )}
       </article>
 
-      <div className="secretsGrid">
-        {/* CARD 1: GEMINI API KEY */}
-        <article className="pocPanel">
-          <div className="dockerHeader">
-            <div>
-              <h2>Gemini · Clé API (Google AI Studio)</h2>
-              <p>Rapide, idéal pour générer des plans JSON structurés et la CI</p>
-            </div>
-            <em className={status?.geminiApiConfigured ? "" : "errBadge"}>
-              {status?.geminiApiConfigured
-                ? `Configurée (${status.geminiApiHint ?? "OK"})`
-                : "Non configurée"}
-            </em>
+      {/* CARD 1: ANTIGRAVITY CLI (GOOGLE ACCOUNT / GOOGLE ONE) */}
+      <article className="pocPanel">
+        <div className="dockerHeader">
+          <div>
+            <h2>Antigravity · Compte Google / Google One (CLI <code>agy</code>)</h2>
+            <p>
+              Moteur IA officiel connecté directement à ton abonnement Google
+              (zéro clé API, zéro mot de passe saisi dans RedStage)
+            </p>
           </div>
+          <em className={agyReady ? "" : "warnBadge"}>
+            {status?.agyInstalled
+              ? status.agyAuthenticated
+                ? "Connecté · Compte Google actif"
+                : "Installé · Connexion requise"
+              : "CLI agy non installé"}
+          </em>
+        </div>
 
-          <label style={{ marginTop: 0 }}>
-            Clé GEMINI_API_KEY
-            <input
-              type="password"
-              value={apiKey}
-              placeholder="Coller votre clé AIza..."
-              onChange={(e) => setApiKey(e.target.value)}
-            />
-          </label>
-
-          <label style={{ marginTop: 0 }}>
-            Modèle Gemini API
-            <select
-              value={model}
-              style={{ background: "#f8f9fb", color: "#14171d", border: "1px solid #d5dbe4" }}
-              onChange={(e) => setModel(e.target.value)}
-            >
-              <option value="gemini-2.5-flash">gemini-2.5-flash (rapide & économique)</option>
-              <option value="gemini-2.5-pro">gemini-2.5-pro (raisonnement avancé)</option>
-              <option value="gemini-2.0-flash">gemini-2.0-flash</option>
-            </select>
-          </label>
-
-          <div className="headActions">
-            <button
-              type="button"
-              className="primary"
-              disabled={!!busy || (!apiKey.trim() && model === status?.geminiModel)}
-              onClick={() =>
-                savePatch(
-                  apiKey.trim()
-                    ? { geminiApiKey: apiKey.trim(), geminiModel: model }
-                    : { geminiModel: model },
-                  "Gemini API",
-                )
-              }
-            >
-              Enregistrer
-            </button>
-            <button
-              type="button"
-              disabled={!!busy || !status?.geminiApiConfigured}
-              onClick={() => testProvider("gemini-api")}
-            >
-              <ShieldCheck />
-              {busy === "test-gemini-api" ? "Test en cours…" : "Tester la clé"}
-            </button>
-            {status?.geminiApiConfigured && status.geminiApiSource === "vault" && (
-              <button
-                type="button"
-                disabled={!!busy}
-                onClick={() => savePatch({ geminiApiKey: "" }, "Suppression clé Gemini")}
-              >
-                <Trash2 /> Supprimer
-              </button>
-            )}
-          </div>
-
-          <section>
-            Obtenir une clé officielle :{" "}
-            <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer">
-              aistudio.google.com/apikey ↗
-            </a>
-          </section>
-        </article>
-
-        {/* CARD 2: GEMINI CLI (GOOGLE ACCOUNT / GOOGLE ONE) */}
-        <article className="pocPanel">
-          <div className="dockerHeader">
-            <div>
-              <h2>Gemini · Compte Google / Google One (CLI)</h2>
-              <p>Utilise ton abonnement Google officiel via le CLI local <code>gemini</code></p>
-            </div>
-            <em
-              className={
-                status?.geminiCliInstalled && status?.geminiCliAuthenticated
-                  ? ""
-                  : "warnBadge"
-              }
-            >
-              {status?.geminiCliInstalled
-                ? status.geminiCliAuthenticated
-                  ? `Connecté (${status.geminiCliAccountHint ?? "Google"})`
-                  : "Installé · Connexion requise"
-                : "CLI non installé"}
-            </em>
-          </div>
-
+        <div className="secretsGrid">
           <section>
             <strong>État détecté sur ce poste</strong>
             <code>
-              Binaire gemini :{" "}
-              {status?.geminiCliInstalled
-                ? status.geminiCliPath ?? "présent"
-                : "absent du PATH"}
+              Binaire agy :{" "}
+              {status?.agyInstalled
+                ? status.agyPath ?? "présent"
+                : "absent du PATH (~/.local/bin/agy)"}
             </code>
             <code>
-              Session OAuth Google (~/.gemini/) :{" "}
-              {status?.geminiCliAuthenticated ? "Active" : "Aucune session active"}
+              Session Antigravity (~/.gemini/antigravity-cli/) :{" "}
+              {status?.agyAuthenticated ? "Active" : "Aucune session détectée"}
             </code>
           </section>
 
-          {!status?.geminiCliInstalled && (
-            <section>
-              <div className="pocHead">
-                <strong>1. Installer Gemini CLI officiel</strong>
-                <button
-                  type="button"
-                  className="miniBtn"
-                  onClick={() => copyCommand("npm install -g @google/gemini-cli")}
-                >
-                  {copiedCmd === "npm install -g @google/gemini-cli" ? <Check /> : <Copy />}
-                  Copier
-                </button>
-              </div>
-              <code>npm install -g @google/gemini-cli</code>
-            </section>
-          )}
+          <section>
+            <label className="stackedLabel">
+              Modèle IA utilisé par AI Director
+              <select
+                value={model}
+                style={{
+                  background: "#ffffff",
+                  color: "#14171d",
+                  border: "1px solid #d5dbe4",
+                }}
+                onChange={(e) => setModel(e.target.value)}
+              >
+                <option value="gemini-helium-low">
+                  Gemini Helium (Rapide · recommandé pour le Studio)
+                </option>
+                <option value="gemini-helium-medium">
+                  Gemini Helium (Équilibré)
+                </option>
+                <option value="gemini-4-neon-medium">
+                  Gemini Neon (Raisonnement avancé)
+                </option>
+                <option value="gemini-4-neon-high">
+                  Gemini Neon (Raisonnement profond)
+                </option>
+                <option value="gemini-4-hydrogen-medium">
+                  Gemini Hydrogen (Standard)
+                </option>
+              </select>
+            </label>
+          </section>
+        </div>
 
+        {!agyReady && (
           <section>
             <div className="pocHead">
               <strong>
-                {status?.geminiCliInstalled
+                {status?.agyInstalled
                   ? "Connecter ton compte Google / Google One"
-                  : "2. Lancer la connexion Google OAuth"}
+                  : "Installer & connecter Antigravity CLI (agy)"}
               </strong>
               <button
                 type="button"
                 className="miniBtn"
-                onClick={() => copyCommand("gemini")}
+                onClick={() => copyCommand("agy")}
               >
-                {copiedCmd === "gemini" ? <Check /> : <Copy />}
+                {copiedCmd === "agy" ? <Check /> : <Copy />}
                 Copier
               </button>
             </div>
             <p style={{ marginTop: 4 }}>
-              Ouvre un terminal sur ta machine, lance <code>gemini</code> et choisis{" "}
-              <strong>Login with Google</strong>. RedStage ne te demandera jamais ton mot de passe Google.
+              Ouvre un terminal sur ta machine, lance <code>agy</code> et choisis{" "}
+              <strong>Continue with Google</strong>, puis clique sur{" "}
+              <strong>Vérifier ma connexion</strong>. Plus d’infos sur{" "}
+              <a
+                href="https://antigravity.google"
+                target="_blank"
+                rel="noreferrer"
+              >
+                antigravity.google ↗
+              </a>
+              .
             </p>
           </section>
+        )}
 
-          <div className="headActions">
-            <button type="button" disabled={!!busy} onClick={refresh}>
-              <RefreshCw /> Vérifier ma connexion
-            </button>
-            <button
-              type="button"
-              className="primary"
-              disabled={
-                !!busy || !status?.geminiCliInstalled || !status?.geminiCliAuthenticated
-              }
-              onClick={() => testProvider("gemini-cli")}
-            >
-              <Terminal />
-              {busy === "test-gemini-cli" ? "Test Gemini CLI…" : "Tester Gemini CLI"}
-            </button>
-          </div>
-        </article>
-      </div>
+        <div className="headActions">
+          <button
+            type="button"
+            className="primary"
+            disabled={!!busy || model === status?.agyModel}
+            onClick={() => savePatch({ agyModel: model }, "Modèle Antigravity")}
+          >
+            <ShieldCheck /> Enregistrer le modèle
+          </button>
+          <button
+            type="button"
+            className={agyReady ? "primary" : ""}
+            disabled={!!busy || !agyReady}
+            onClick={testAgy}
+          >
+            <Terminal />
+            {busy === "test-agy"
+              ? "Test en cours (~20 s)…"
+              : "Tester Antigravity (agy)"}
+          </button>
+          <button type="button" disabled={!!busy} onClick={refresh}>
+            <RefreshCw /> Vérifier ma connexion
+          </button>
+        </div>
+      </article>
 
-      {/* CARD 3: TEST PERSONA TOKENS */}
+      {/* CARD 2: TEST PERSONA TOKENS */}
       <article className="pocPanel">
         <div className="dockerHeader">
           <div>
-            <h2>Jetons & Personas de test locaux (réutilisés par Audit IDOR & Pipelines)</h2>
+            <h2>
+              Jetons & Personas de test locaux (réutilisés par Audit IDOR &
+              Pipelines)
+            </h2>
             <p>
-              Optionnel : enregistre ici des jetons de test locaux pour que l’Audit BOLA/IDOR les
-              utilise automatiquement sans les ressaisir.
+              Optionnel : enregistre ici des jetons de test locaux pour que
+              l’Audit BOLA/IDOR les utilise automatiquement sans les ressaisir.
             </p>
           </div>
         </div>
@@ -368,7 +329,9 @@ export function Secrets() {
           </label>
           <label>
             Token Admin local ·{" "}
-            <strong>{status?.adminTokenConfigured ? "Configuré" : "Vide"}</strong>
+            <strong>
+              {status?.adminTokenConfigured ? "Configuré" : "Vide"}
+            </strong>
             <input
               type="password"
               value={adminToken}
@@ -392,14 +355,20 @@ export function Secrets() {
           <button
             type="button"
             className="primary"
-            disabled={!!busy || (!personaA && !personaB && !adminToken && !devTotp)}
+            disabled={
+              !!busy ||
+              (!personaA.trim() &&
+                !personaB.trim() &&
+                !adminToken.trim() &&
+                !devTotp.trim())
+            }
             onClick={() => {
               const patch: Record<string, string> = {};
               if (personaA.trim()) patch.personaAToken = personaA.trim();
               if (personaB.trim()) patch.personaBToken = personaB.trim();
               if (adminToken.trim()) patch.adminToken = adminToken.trim();
               if (devTotp.trim()) patch.devTotpSecret = devTotp.trim();
-              savePatch(patch, "Jetons Personas");
+              savePatch(patch, "Jetons personas");
             }}
           >
             Enregistrer les jetons
@@ -419,11 +388,11 @@ export function Secrets() {
                     adminToken: "",
                     devTotpSecret: "",
                   },
-                  "Purge jetons Personas",
+                  "Effacement jetons",
                 )
               }
             >
-              <Trash2 /> Tout effacer
+              <Trash2 /> Vider tous les jetons
             </button>
           )}
         </div>

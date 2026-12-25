@@ -7,9 +7,9 @@ use std::{process::Stdio, time::Duration};
 
 #[derive(Clone, Default, Debug)]
 pub struct AiCredentials {
-    pub gemini_api_key: Option<String>,
-    pub gemini_model: Option<String>,
-    pub cli_authenticated: bool,
+    pub agy_path: Option<String>,
+    pub agy_model: String,
+    pub agy_authenticated: bool,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -91,7 +91,7 @@ pub struct Diagnosis {
     pub checks: Vec<String>,
 }
 
-/// Build a strictly redacted, bounded summary of ProjectBrain safe to pass to Gemini CLI or API.
+/// Build a strictly redacted, bounded summary of ProjectBrain safe to pass to Antigravity CLI (`agy`).
 pub fn build_brain_digest(project_name: &str, brain: &ProjectBrain) -> BrainDigest {
     let sample_graphql_ops: Vec<String> = brain
         .graphql_ops
@@ -181,7 +181,6 @@ fn extract_json_payload(raw: &str) -> String {
     } else {
         cleaned
     };
-    // Locate the outer JSON object or array even if CLI prepends log text
     let obj_start = unfenced.find('{');
     let arr_start = unfenced.find('[');
     let start = match (obj_start, arr_start) {
@@ -205,144 +204,150 @@ fn extract_json_payload(raw: &str) -> String {
 }
 
 #[cfg(test)]
-fn parse_response(provider: &str, response: &Value) -> Result<Plan> {
-    let answer = match provider {
-        "gemini-cli" => &response["response"],
-        "gemini-api" => &response["candidates"][0]["content"]["parts"][0]["text"],
-        _ => bail!("Fournisseur inconnu"),
-    };
+fn parse_response(response: &Value) -> Result<Plan> {
+    let answer = &response["response"];
     serde_json::from_str::<Plan>(answer.as_str().context("Réponse absente")?)?.validate()
 }
 
-pub async fn invoke_gemini_raw(
-    provider: &str,
-    prompt_text: &str,
-    creds: &AiCredentials,
-) -> Result<String> {
-    let safe_prompt = redact_inline(prompt_text);
-    match provider {
-        "gemini-cli" => {
-            ensure!(
-                creds.cli_authenticated,
-                "AUTH_REQUIRED:gemini-cli:Aucun compte Google connecté dans Gemini CLI"
-            );
-            let mut cmd = tokio::process::Command::new("gemini");
-            let output = tokio::time::timeout(
-                Duration::from_secs(60),
-                cmd.current_dir(std::env::temp_dir())
-                    .stdin(Stdio::null())
-                    .args(["--skip-trust", "-p", &safe_prompt, "-o", "json"])
-                    .kill_on_drop(true)
-                    .output(),
-            )
-            .await
-            .context("Délai dépassé sur Gemini CLI (60 s)")??;
-            ensure!(
-                output.status.success(),
-                "Gemini CLI a échoué (vérifier ta connexion Google dans un terminal avec `gemini`)"
-            );
-            let stdout_str = String::from_utf8_lossy(&output.stdout);
-            let json_block = extract_json_payload(&stdout_str);
-            let envelope: Value =
-                serde_json::from_str(&json_block).context("Réponse JSON Gemini CLI illisible")?;
-            let text = envelope
-                .get("response")
-                .and_then(|v| v.as_str())
-                .context("Champ response absent de Gemini CLI")?;
-            Ok(extract_json_payload(text))
-        }
-        "gemini-api" => {
-            let key = creds
-                .gemini_api_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| {
-                    std::env::var("GEMINI_API_KEY")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                })
-                .ok_or_else(|| {
-                    anyhow::anyhow!("AUTH_REQUIRED:gemini-api:Clé Gemini API non configurée")
-                })?;
-            let model = creds
-                .gemini_model
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| std::env::var("REDSTAGE_GEMINI_MODEL").ok())
-                .unwrap_or_else(|| "gemini-2.5-flash".into());
-            ensure!(
-                model
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c)),
-                "Modèle Gemini invalide"
-            );
-            let client = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(45))
-                .build()?;
-            let url = format!(
-                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-            );
-            let res = client
-                .post(url)
-                .header("x-goog-api-key", key)
-                .json(&json!({
-                    "contents": [{"parts": [{"text": safe_prompt}]}],
-                    "generationConfig": {"responseMimeType": "application/json"}
-                }))
-                .send()
-                .await?;
-            if res.status().as_u16() == 401 || res.status().as_u16() == 403 {
-                bail!("AUTH_REQUIRED:gemini-api:Clé Gemini API invalide ou refusée par Google");
-            }
-            let envelope: Value = res.error_for_status()?.json().await?;
-            let text = envelope["candidates"][0]["content"]["parts"][0]["text"]
-                .as_str()
-                .context("Réponse Gemini API vide")?;
-            Ok(extract_json_payload(text))
-        }
-        _ => bail!("Sélectionner un moteur IA valide : gemini-cli ou gemini-api"),
-    }
+fn is_valid_provider(provider: &str) -> bool {
+    matches!(provider, "" | "agy" | "agy-cli")
 }
 
-pub async fn test_provider_connection(provider: &str, creds: &AiCredentials) -> Result<String> {
-    let raw = invoke_gemini_raw(
-        provider,
-        r#"Return strictly this JSON object without markdown: {"ok":true,"engine":"gemini"}"#,
+/// Calls Antigravity CLI (`agy`) in non-interactive JSON mode using the user's signed-in Google account.
+pub async fn invoke_agy_raw(prompt_text: &str, creds: &AiCredentials) -> Result<String> {
+    let bin = creds
+        .agy_path
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "AUTH_REQUIRED:agy:Antigravity CLI (agy) n'est pas installé sur ce poste"
+            )
+        })?;
+    ensure!(
+        creds.agy_authenticated,
+        "AUTH_REQUIRED:agy:Aucun compte Google connecté dans Antigravity CLI (agy)"
+    );
+    let model = if creds.agy_model.trim().is_empty() {
+        "gemini-helium-low".to_string()
+    } else {
+        creds.agy_model.trim().to_string()
+    };
+    ensure!(
+        model
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c)),
+        "Modèle Antigravity invalide"
+    );
+
+    let safe_prompt = redact_inline(prompt_text);
+    let print_arg = format!("--print={safe_prompt}");
+
+    let mut cmd = tokio::process::Command::new(bin);
+    let output = tokio::time::timeout(
+        Duration::from_secs(100),
+        cmd.current_dir(std::env::temp_dir())
+            .stdin(Stdio::null())
+            .args([
+                "--output-format",
+                "json",
+                "--disable-slash-commands",
+                "--print-timeout",
+                "90s",
+                "--model",
+                &model,
+                &print_arg,
+            ])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("Délai dépassé sur Antigravity CLI (100 s)")??;
+
+    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    let stderr_str = String::from_utf8_lossy(&output.stderr);
+    let combined_lower = format!("{stdout_str}\n{stderr_str}").to_lowercase();
+    if combined_lower.contains("sign in")
+        || combined_lower.contains("not authenticated")
+        || combined_lower.contains("unauthenticated")
+        || combined_lower.contains("login")
+    {
+        bail!(
+            "AUTH_REQUIRED:agy:Session Google Antigravity requise — lance `agy` dans un terminal pour te connecter"
+        );
+    }
+    ensure!(
+        output.status.success(),
+        "Antigravity CLI (agy) a échoué : {}",
+        redact_inline(
+            stderr_str
+                .trim()
+                .chars()
+                .take(180)
+                .collect::<String>()
+                .as_str()
+        )
+    );
+
+    let json_block = extract_json_payload(&stdout_str);
+    let envelope: Value =
+        serde_json::from_str(&json_block).context("Réponse JSON Antigravity CLI illisible")?;
+    let text = envelope
+        .get("response")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Réponse vide ou délai dépassé sur Antigravity (agy) — réessaie avec le modèle rapide gemini-helium-low."
+            )
+        })?;
+    Ok(extract_json_payload(text))
+}
+
+pub async fn test_provider_connection(creds: &AiCredentials) -> Result<String> {
+    let raw = invoke_agy_raw(
+        r#"Return strictly this JSON object without markdown or extra text: {"ok":true,"engine":"agy"}"#,
         creds,
     )
     .await?;
-    let parsed: Value = serde_json::from_str(&raw).context("Réponse de test Gemini invalide")?;
-    ensure!(parsed["ok"] == true, "Réponse inattendue de Gemini");
-    Ok(format!("Connexion {provider} vérifiée avec succès."))
+    let parsed: Value =
+        serde_json::from_str(&raw).context("Réponse de test Antigravity invalide")?;
+    ensure!(parsed["ok"] == true, "Réponse inattendue d'Antigravity");
+    Ok(format!(
+        "Connexion Antigravity · Compte Google vérifiée ({}).",
+        if creds.agy_model.is_empty() {
+            "gemini-helium-low"
+        } else {
+            creds.agy_model.as_str()
+        }
+    ))
 }
 
-pub async fn compile(project: &Project, provider: &str, prompt: &str) -> Result<Plan> {
+pub async fn compile(
+    project: &Project,
+    provider: &str,
+    prompt: &str,
+    creds: &AiCredentials,
+) -> Result<Plan> {
     ensure!(
         !prompt.is_empty() && prompt.len() <= 800,
         "Mission invalide"
     );
-    if provider == "local" {
-        return local_parse_plan(prompt);
-    }
+    ensure!(
+        is_valid_provider(provider),
+        "Seul Antigravity (agy · Compte Google) est actif."
+    );
     ensure!(
         project.cli.allowlist.iter().any(|s| s == "gemini-plan"),
         "Fournisseur désactivé"
     );
     let instruction = instruction(prompt)?;
-    let creds = AiCredentials {
-        cli_authenticated: true,
-        ..Default::default()
-    };
-    let raw = invoke_gemini_raw(provider, &instruction, &creds).await?;
+    let raw = invoke_agy_raw(&instruction, creds).await?;
     serde_json::from_str::<Plan>(&raw)?.validate()
 }
 
-/// Real Gemini-powered Smart Mission Suggestions grounded in the redacted ProjectBrain.
+/// Real Antigravity-powered Smart Mission Suggestions grounded in the redacted ProjectBrain.
 pub async fn suggest_missions(
     project: &Project,
     project_name: &str,
@@ -351,8 +356,8 @@ pub async fn suggest_missions(
     creds: &AiCredentials,
 ) -> Result<Vec<MissionSuggestion>> {
     ensure!(
-        matches!(provider, "gemini-cli" | "gemini-api"),
-        "Choisir Gemini CLI (Compte Google) ou Gemini API."
+        is_valid_provider(provider),
+        "Seul Antigravity (agy · Compte Google) est actif."
     );
     ensure!(
         project.cli.allowlist.iter().any(|s| s == "gemini-plan"),
@@ -363,7 +368,7 @@ pub async fn suggest_missions(
     let prompt = format!(
         "You are RedStage AI Director. Based ONLY on this redacted project context JSON: {digest_json}\n\
          Propose 4 precise, domain-specific French QA / live multi-bot simulation / security mission prompts tailored to this exact project.\n\
-         Return ONLY a valid JSON array of 4 objects with exact keys:\n\
+         Return ONLY a valid JSON array of 4 objects without markdown fences, with exact keys:\n\
          - id (short slug string)\n\
          - category (one of: lifecycle, race, realtime, security)\n\
          - title (short French title, max 75 chars)\n\
@@ -373,10 +378,13 @@ pub async fn suggest_missions(
          - days (integer 0..14)\n\
          - modules (array of 2..4 short tags like Playwright, Swarm, Time-Warp, Race, Pentest)."
     );
-    let raw = invoke_gemini_raw(provider, &prompt, creds).await?;
+    let raw = invoke_agy_raw(&prompt, creds).await?;
     let list: Vec<MissionSuggestion> =
-        serde_json::from_str(&raw).context("Format de suggestions Gemini invalide")?;
-    ensure!(!list.is_empty(), "Gemini n'a retourné aucune suggestion");
+        serde_json::from_str(&raw).context("Format de suggestions Antigravity invalide")?;
+    ensure!(
+        !list.is_empty(),
+        "Antigravity n'a retourné aucune suggestion"
+    );
     Ok(list
         .into_iter()
         .take(6)
@@ -391,7 +399,7 @@ pub async fn suggest_missions(
         .collect())
 }
 
-/// Real Gemini-powered Mission Plan Generator: turns any French prompt + ProjectBrain into executable phases.
+/// Real Antigravity-powered Mission Plan Generator: turns any French prompt + ProjectBrain into executable phases.
 pub async fn compile_mission(
     project: &Project,
     project_name: &str,
@@ -401,8 +409,8 @@ pub async fn compile_mission(
     creds: &AiCredentials,
 ) -> Result<CompiledMission> {
     ensure!(
-        matches!(provider, "gemini-cli" | "gemini-api"),
-        "Choisir Gemini CLI (Compte Google) ou Gemini API."
+        is_valid_provider(provider),
+        "Seul Antigravity (agy · Compte Google) est actif."
     );
     ensure!(
         !prompt.trim().is_empty() && prompt.len() <= 2000,
@@ -431,7 +439,7 @@ pub async fn compile_mission(
     let ai_prompt = format!(
         "You are RedStage AI Director. Project context JSON (redacted): {digest_json}\n\
          User mission in French: {safe_user_prompt}\n\
-         Generate an actionable step-by-step simulation plan as a single JSON object with exact keys:\n\
+         Generate an actionable step-by-step simulation plan as a single JSON object without markdown fences, with exact keys:\n\
          - summary (concise French summary string)\n\
          - actors (integer 1..500)\n\
          - heroes (integer 1..5)\n\
@@ -442,9 +450,9 @@ pub async fn compile_mission(
          Return ONLY valid JSON."
     );
 
-    let raw = invoke_gemini_raw(provider, &ai_prompt, creds).await?;
+    let raw = invoke_agy_raw(&ai_prompt, creds).await?;
     let parsed: AiCompiledPayload =
-        serde_json::from_str(&raw).context("Format de plan Gemini invalide")?;
+        serde_json::from_str(&raw).context("Format de plan Antigravity invalide")?;
     ensure!(!parsed.phases.is_empty(), "Plan IA vide");
 
     let actors = parsed.actors.clamp(1, 500);
@@ -472,7 +480,7 @@ pub async fn compile_mission(
 
     let suggested_pipeline = if is_ligeo {
         Some(json!({
-            "name": format!("Plan IA Gemini · {}", digest.project_name),
+            "name": format!("Plan IA Antigravity · {}", digest.project_name),
             "maxRps": 120,
             "allowlist": ["node --version"],
             "variables": {},
@@ -512,7 +520,7 @@ pub async fn compile_mission(
     };
 
     Ok(CompiledMission {
-        provider: provider.into(),
+        provider: format!("agy ({})", creds.agy_model),
         project_name: digest.project_name,
         summary: redact_inline(&parsed.summary),
         actors,
@@ -534,8 +542,8 @@ pub async fn diagnose_issue(
     creds: &AiCredentials,
 ) -> Result<Diagnosis> {
     ensure!(
-        matches!(provider, "gemini-cli" | "gemini-api"),
-        "Choisir Gemini CLI (Compte Google) ou Gemini API."
+        is_valid_provider(provider),
+        "Seul Antigravity (agy · Compte Google) est actif."
     );
     ensure!(
         project.cli.allowlist.iter().any(|s| s == "gemini-plan"),
@@ -549,7 +557,7 @@ pub async fn diagnose_issue(
         .collect();
     let ai_prompt = format!(
         "You are RedStage Root-Cause Analyst. Target: {}. Error: {safe_err}. Redacted Docker logs: {:?}.\n\
-         Return strictly one JSON object with keys: severity (low|medium|high|critical), rootCause (French), suggestedFix (French), checks (array of 2-3 short French verification steps).",
+         Return strictly one JSON object without markdown fences, with keys: severity (low|medium|high|critical), rootCause (French), suggestedFix (French), checks (array of 2-3 short French verification steps).",
         target_url.unwrap_or("localhost"),
         safe_logs
     );
@@ -561,10 +569,11 @@ pub async fn diagnose_issue(
         suggested_fix: String,
         checks: Vec<String>,
     }
-    let raw = invoke_gemini_raw(provider, &ai_prompt, creds).await?;
-    let parsed: AiDiag = serde_json::from_str(&raw).context("Format diagnostic Gemini invalide")?;
+    let raw = invoke_agy_raw(&ai_prompt, creds).await?;
+    let parsed: AiDiag =
+        serde_json::from_str(&raw).context("Format diagnostic Antigravity invalide")?;
     Ok(Diagnosis {
-        provider: provider.into(),
+        provider: format!("agy ({})", creds.agy_model),
         severity: parsed.severity,
         root_cause: redact_inline(&parsed.root_cause),
         suggested_fix: redact_inline(&parsed.suggested_fix),
@@ -586,17 +595,13 @@ mod tests {
         let prompt = instruction("3 héros, 10 sessions. Bearer CANARY").unwrap();
         assert!(!prompt.contains("CANARY"));
         let plan = r#"{"actors":10,"heroes":3,"days":1}"#;
-        let api = json!({"candidates":[{"content":{"parts":[{"text":plan}]}}]});
-        assert_eq!(parse_response("gemini-api", &api).unwrap().heroes, 3);
         assert_eq!(
-            parse_response("gemini-cli", &json!({"response":plan}))
+            parse_response(&json!({"status":"SUCCESS","response":plan}))
                 .unwrap()
                 .actors,
             10
         );
-        assert!(
-            parse_response("gemini-cli", &json!({"response":plan.replace("10","501")})).is_err()
-        );
+        assert!(parse_response(&json!({"response":plan.replace("10","501")})).is_err());
     }
 
     #[test]
@@ -636,7 +641,7 @@ mod tests {
         assert!(!serialized.contains("admin@secret.dev"));
         assert!(!serialized.contains("CANARY_JWT"));
 
-        let extracted = extract_json_payload("Loaded extensions...\n```json\n{\"ok\":true}\n```");
+        let extracted = extract_json_payload("Loaded...\n```json\n{\"ok\":true}\n```");
         assert_eq!(extracted, "{\"ok\":true}");
     }
 }

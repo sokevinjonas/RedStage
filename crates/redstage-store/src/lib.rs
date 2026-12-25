@@ -1,7 +1,6 @@
 pub mod secrets;
 pub use secrets::{
-    SecretsStatus, SecretsUpdate, StoredSecrets, effective_gemini_api_key, get_secrets_status,
-    load_secrets, update_secrets,
+    SecretsStatus, SecretsUpdate, StoredSecrets, get_secrets_status, load_secrets, update_secrets,
 };
 
 use anyhow::{Result, ensure};
