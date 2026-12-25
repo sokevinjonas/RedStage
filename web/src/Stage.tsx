@@ -8,6 +8,8 @@ import {
   Download,
   Globe,
   KeyRound,
+  Maximize2,
+  Minimize2,
   Monitor,
   Play,
   RefreshCw,
@@ -143,14 +145,77 @@ export function Stage({
   const [trace, setTrace] = useState("");
   const [message, setMessage] = useState("");
   const [live, setLive] = useState(false);
+  const [autoStartAutopilot, setAutoStartAutopilot] = useState(true);
+  const [autopilot, setAutopilot] = useState<{
+    running: boolean;
+    step?: number;
+    maxSteps?: number;
+    status?: string;
+    done?: boolean;
+    error?: string;
+  }>({ running: false });
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const stageCardRef = useRef<HTMLElement | null>(null);
+  const autoTriggeredRef = useRef(false);
   const socket = useRef<WebSocket | null>(null);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    function onFsChange() {
+      if (!document.fullscreenElement) setIsFullscreen(false);
+    }
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") setIsFullscreen(false);
+    }
+    document.addEventListener("fullscreenchange", onFsChange);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("fullscreenchange", onFsChange);
+      window.removeEventListener("keydown", onKey);
       socket.current?.close();
-    },
-    [],
-  );
+    };
+  }, []);
+
+  async function toggleFullscreen() {
+    if (isFullscreen) {
+      setIsFullscreen(false);
+      if (document.fullscreenElement) {
+        await document.exitFullscreen().catch(() => {});
+      }
+      return;
+    }
+    setIsFullscreen(true);
+    if (stageCardRef.current?.requestFullscreen) {
+      await stageCardRef.current.requestFullscreen().catch(() => {});
+    }
+  }
+
+  function startAutopilot() {
+    const goalText =
+      aiPrompt.trim() ||
+      aiMission?.summary ||
+      "Explorer l'application locale, vérifier la navigation principale et les formulaires visibles.";
+    setAutopilot({
+      running: true,
+      step: 1,
+      maxSteps: 12,
+      status: "Démarrage Autopilot IA (agy)…",
+    });
+    sendRaw({
+      cmd: "autopilot_start",
+      goal: goalText,
+      stack,
+      maxSteps: 12,
+    });
+  }
+
+  function stopAutopilot() {
+    sendRaw({ cmd: "autopilot_stop" });
+    setAutopilot((prev) => ({
+      ...prev,
+      running: false,
+      status: "Autopilot arrêté.",
+    }));
+  }
 
   async function refreshAiStatus(): Promise<SecretsStatus | undefined> {
     try {
@@ -351,6 +416,8 @@ export function Stage({
     setRecorded([]);
     setRecordedScript("");
     setRecording(false);
+    setAutopilot({ running: false });
+    autoTriggeredRef.current = false;
 
     const qs = new URLSearchParams({
       mode: "live",
@@ -368,9 +435,36 @@ export function Stage({
 
     ws.onmessage = (event) => {
       const data = JSON.parse(event.data);
+      if (data.authRequired) {
+        setShowAuthModal(true);
+      }
+      if (data.autopilot) {
+        setAutopilot(data.autopilot);
+      }
       if (data.frame) {
         setCurrent(data);
         setMessage("");
+        if (autoStartAutopilot && !autoTriggeredRef.current) {
+          autoTriggeredRef.current = true;
+          const goalText =
+            aiPrompt.trim() ||
+            aiMission?.summary ||
+            "Explorer l'application locale et vérifier les écrans principaux sans erreur.";
+          setAutopilot({
+            running: true,
+            step: 1,
+            maxSteps: 12,
+            status: "Autopilot IA démarré automatiquement…",
+          });
+          ws.send(
+            JSON.stringify({
+              cmd: "autopilot_start",
+              goal: goalText,
+              stack,
+              maxSteps: 12,
+            }),
+          );
+        }
       }
       if (data.network) {
         setNetwork((prev) => [data.network, ...prev].slice(0, 120));
@@ -395,12 +489,14 @@ export function Stage({
       if (data.done) {
         finished = true;
         setRecording(false);
+        setAutopilot((prev) => ({ ...prev, running: false }));
         setMessage("Session Playwright terminée (trace disponible).");
       }
     };
     ws.onclose = () => {
       setLive(false);
       setRecording(false);
+      setAutopilot((prev) => ({ ...prev, running: false }));
       if (!finished) {
         setMessage(
           "Connexion Stage fermée. Vérifier que les URLs locales répondent et respectent Scope Guard.",
@@ -768,6 +864,24 @@ export function Stage({
                 ● ENREGISTREMENT ({recorded.length})
               </em>
             )}
+            <label
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                margin: 0,
+                fontSize: 12,
+                color: "#374151",
+              }}
+            >
+              <input
+                type="checkbox"
+                style={{ width: "auto" }}
+                checked={autoStartAutopilot}
+                onChange={(e) => setAutoStartAutopilot(e.target.checked)}
+              />
+              Autopilot IA auto
+            </label>
             {live ? (
               <button
                 type="button"
@@ -841,7 +955,10 @@ export function Stage({
 
       {/* SPLIT LIVE STAGE + SYNCHRONIZED TELEMETRY */}
       <div className="liveStageGrid">
-        <article className="screen">
+        <article
+          ref={stageCardRef}
+          className={isFullscreen ? "screen screenFullscreen" : "screen"}
+        >
           <div className="toolbar">
             <h2>Playwright Live</h2>
             {Array.from({ length: liveHeroes }, (_, i) => (
@@ -855,27 +972,78 @@ export function Stage({
                 {i === 0 ? (adminUrl ? "Admin" : "Acteur 0") : "Bot " + i}
               </button>
             ))}
-            {live && (
-              <div className="headActions" style={{ marginInlineStart: "auto" }}>
-                <button
-                  type="button"
-                  className="miniBtn"
-                  onClick={() => sendRaw({ cmd: "viewport", preset: "mobile" })}
-                >
-                  <Smartphone /> 390
-                </button>
-                <button
-                  type="button"
-                  className="miniBtn"
-                  onClick={() =>
-                    sendRaw({ cmd: "viewport", preset: "desktop" })
-                  }
-                >
-                  <Monitor /> 1440
-                </button>
-              </div>
-            )}
+            <div className="headActions" style={{ marginInlineStart: "auto" }}>
+              {live &&
+                (autopilot.running ? (
+                  <button
+                    type="button"
+                    className="miniBtn primary"
+                    onClick={stopAutopilot}
+                  >
+                    <Square /> Arrêter Autopilot
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="miniBtn primary"
+                    onClick={startAutopilot}
+                  >
+                    <Sparkles /> Autopilot IA
+                  </button>
+                ))}
+              {live && (
+                <>
+                  <button
+                    type="button"
+                    className="miniBtn"
+                    onClick={() =>
+                      sendRaw({ cmd: "viewport", preset: "mobile" })
+                    }
+                  >
+                    <Smartphone /> 390
+                  </button>
+                  <button
+                    type="button"
+                    className="miniBtn"
+                    onClick={() =>
+                      sendRaw({ cmd: "viewport", preset: "desktop" })
+                    }
+                  >
+                    <Monitor /> 1440
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                className="miniBtn"
+                onClick={toggleFullscreen}
+                title={
+                  isFullscreen
+                    ? "Quitter le plein écran (Échap)"
+                    : "Afficher Playwright en plein écran"
+                }
+              >
+                {isFullscreen ? <Minimize2 /> : <Maximize2 />}
+                {isFullscreen ? "Quitter plein écran" : "Plein écran"}
+              </button>
+            </div>
           </div>
+
+          {(autopilot.status || autopilot.error) && (
+            <div
+              className={
+                autopilot.error
+                  ? "autopilotBanner is-error"
+                  : autopilot.running
+                    ? "autopilotBanner is-running"
+                    : "autopilotBanner"
+              }
+              role="status"
+            >
+              <Sparkles />
+              <span>{autopilot.error || autopilot.status}</span>
+            </div>
+          )}
 
           {current?.url && (
             <div className="stageUrlBar">
@@ -883,59 +1051,33 @@ export function Stage({
                 {current.url}{" "}
                 {current.width ? `· ${current.width}×${current.height}` : ""}
               </code>
-              <small>Clique directement sur l’aperçu pour interagir</small>
+              <small>
+                {autopilot.running
+                  ? "Autopilot IA aux commandes (aucune saisie requise)"
+                  : "Autopilot prêt · clic manuel possible si besoin"}
+              </small>
             </div>
           )}
 
           {current ? (
-            <img
-              className="clickableStage"
-              alt="Capture Chromium temps réel"
-              src={"data:image/jpeg;base64," + current.frame}
-              onClick={handleStageClick}
-            />
+            <div className="stageFrameWrap">
+              <img
+                className="clickableStage"
+                alt="Capture Chromium temps réel"
+                src={"data:image/jpeg;base64," + current.frame}
+                onClick={handleStageClick}
+              />
+            </div>
           ) : (
             <p>
-              Clique « Lancer Live Stage » pour piloter tes vraies applications
-              locales en temps réel.
+              Clique « Lancer Live Stage » pour lancer les navigateurs — avec{" "}
+              <strong>Autopilot IA auto</strong> coché, le bot pilote les écrans
+              tout seul.
             </p>
           )}
 
           {live && (
             <div className="liveControls">
-              <div className="toolbar">
-                <input
-                  aria-label="Naviguer vers URL locale"
-                  value={navUrl}
-                  onChange={(e) => setNavUrl(e.target.value)}
-                  placeholder="http://127.0.0.1:8090/..."
-                />
-                <button
-                  type="button"
-                  className="miniBtn"
-                  onClick={() => sendRaw({ cmd: "goto", url: navUrl })}
-                >
-                  Aller
-                </button>
-                <input
-                  aria-label="Saisir texte dans le champ actif"
-                  value={typeInput}
-                  onChange={(e) => setTypeInput(e.target.value)}
-                  placeholder="Texte à saisir…"
-                />
-                <button
-                  type="button"
-                  className="miniBtn"
-                  onClick={() => {
-                    if (typeInput) {
-                      sendRaw({ cmd: "type", text: typeInput, submit: false });
-                      setTypeInput("");
-                    }
-                  }}
-                >
-                  Saisir
-                </button>
-              </div>
               <div className="toolbar">
                 <button
                   type="button"
@@ -970,6 +1112,48 @@ export function Stage({
                   <Clock /> +1j Horloge
                 </button>
               </div>
+              {!isFullscreen && (
+                <details>
+                  <summary>Pilotage manuel (optionnel)</summary>
+                  <div className="toolbar" style={{ marginTop: 8 }}>
+                    <input
+                      aria-label="Naviguer vers URL locale"
+                      value={navUrl}
+                      onChange={(e) => setNavUrl(e.target.value)}
+                      placeholder="http://127.0.0.1:8090/..."
+                    />
+                    <button
+                      type="button"
+                      className="miniBtn"
+                      onClick={() => sendRaw({ cmd: "goto", url: navUrl })}
+                    >
+                      Aller
+                    </button>
+                    <input
+                      aria-label="Saisir texte dans le champ actif"
+                      value={typeInput}
+                      onChange={(e) => setTypeInput(e.target.value)}
+                      placeholder="Texte à saisir…"
+                    />
+                    <button
+                      type="button"
+                      className="miniBtn"
+                      onClick={() => {
+                        if (typeInput) {
+                          sendRaw({
+                            cmd: "type",
+                            text: typeInput,
+                            submit: false,
+                          });
+                          setTypeInput("");
+                        }
+                      }}
+                    >
+                      Saisir
+                    </button>
+                  </div>
+                </details>
+              )}
             </div>
           )}
 

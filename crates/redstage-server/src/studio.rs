@@ -542,12 +542,12 @@ pub async fn stage(
         .try_lock_owned()
         .map_err(|_| StatusCode::CONFLICT)?;
     Ok(ws
-        .max_message_size(4096)
+        .max_message_size(16_384)
         .on_upgrade(move |mut socket| async move {
             let _guard = guard;
             let outcome = tokio::time::timeout(
                 Duration::from_secs(600),
-                bridge(&mut socket, options, live_mode, app.events.clone()),
+                bridge(&mut socket, options, live_mode, app.clone()),
             )
             .await;
             if !matches!(outcome, Ok(Ok(()))) {
@@ -616,11 +616,13 @@ async fn bridge(
     socket: &mut axum::extract::ws::WebSocket,
     options: Options,
     live_mode: bool,
-    events: broadcast::Sender<String>,
+    app: App,
 ) -> anyhow::Result<()> {
+    let events = app.events.clone();
     let mode_arg = if live_mode { "live" } else { "synthetic" };
     let target_arg = options.target_url.unwrap_or_default();
     let admin_arg = options.admin_url.unwrap_or_default();
+    let has_admin_slot = !admin_arg.trim().is_empty();
     let mut child = tokio::process::Command::new("node")
         .args([
             "--experimental-strip-types",
@@ -647,12 +649,24 @@ async fn bridge(
             .ok_or_else(|| anyhow::anyhow!("stdout"))?,
     )
     .lines();
+
+    let (auto_cmd_tx, mut auto_cmd_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (ui_tx, mut ui_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let dom_slot: Arc<Mutex<Option<tokio::sync::oneshot::Sender<Value>>>> = Default::default();
+    let mut autopilot_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut done = false;
+
     loop {
         tokio::select! {
             line = lines.next_line() => {
                 let Some(line) = line? else { break };
                 let event: Value = serde_json::from_str(&line)?;
+                if let Some(dom) = event.get("domSnapshot") {
+                    if let Some(tx) = dom_slot.lock().await.take() {
+                        let _ = tx.send(dom.clone());
+                    }
+                    continue;
+                }
                 if let Some(text) = event["log"].as_str() {
                     let _ = events.send(format!("[STAGE] {}", redstage_core::redact_inline(text)));
                 }
@@ -688,9 +702,68 @@ async fn bridge(
                 }
                 if socket.send(Message::Text(line.into())).await.is_err() || done { break }
             }
+            Some(auto_cmd) = auto_cmd_rx.recv() => {
+                let _ = input.write_all(format!("{auto_cmd}\n").as_bytes()).await;
+            }
+            Some(ui_msg) = ui_rx.recv() => {
+                if socket.send(Message::Text(ui_msg.into())).await.is_err() {
+                    break;
+                }
+            }
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(Message::Text(cmd))) => {
+                        if cmd.trim().starts_with('{')
+                            && let Ok(parsed) = serde_json::from_str::<Value>(cmd.as_str())
+                        {
+                            match parsed.get("cmd").and_then(Value::as_str) {
+                                Some("autopilot_stop") => {
+                                    if let Some(h) = autopilot_task.take() {
+                                        h.abort();
+                                    }
+                                    let _ = events.send("[AUTOPILOT] Arrêté par l'utilisateur.".into());
+                                    let _ = ui_tx.send(
+                                        json!({"autopilot":{"running":false,"status":"Autopilot arrêté."}})
+                                            .to_string(),
+                                    );
+                                    continue;
+                                }
+                                Some("autopilot_start") => {
+                                    if let Some(h) = autopilot_task.take() {
+                                        h.abort();
+                                    }
+                                    let goal = parsed
+                                        .get("goal")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("Explorer l'application et vérifier les parcours principaux")
+                                        .trim()
+                                        .to_string();
+                                    let stack_name = parsed
+                                        .get("stack")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or(&app.project.project)
+                                        .to_string();
+                                    let max_steps = parsed
+                                        .get("maxSteps")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(12)
+                                        .clamp(1, 20) as usize;
+                                    autopilot_task = Some(tokio::spawn(run_autopilot_loop(
+                                        app.clone(),
+                                        stack_name,
+                                        goal,
+                                        max_steps,
+                                        has_admin_slot,
+                                        auto_cmd_tx.clone(),
+                                        ui_tx.clone(),
+                                        dom_slot.clone(),
+                                    )));
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
                         if let Some(valid) = validate_stage_command(cmd.as_str()) {
                             input.write_all(format!("{valid}\n").as_bytes()).await?;
                         }
@@ -701,8 +774,342 @@ async fn bridge(
             }
         }
     }
+    if let Some(h) = autopilot_task.take() {
+        h.abort();
+    }
     drop(input);
     let status = tokio::time::timeout(Duration::from_secs(5), child.wait()).await??;
     anyhow::ensure!(done && status.success(), "Stage interrompu");
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_autopilot_loop(
+    app: App,
+    stack_name: String,
+    goal: String,
+    max_steps: usize,
+    has_admin_slot: bool,
+    auto_cmd_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    ui_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    dom_slot: Arc<Mutex<Option<tokio::sync::oneshot::Sender<Value>>>>,
+) {
+    let creds = load_ai_credentials().await;
+    if !creds.agy_authenticated || creds.agy_path.is_none() {
+        let _ = ui_tx.send(
+            json!({
+                "authRequired": true,
+                "autopilot": {
+                    "running": false,
+                    "error": "Antigravity (agy) non connecté — vérifie Secrets & Clés."
+                }
+            })
+            .to_string(),
+        );
+        return;
+    }
+
+    let recipe = redstage_store::get_auth_recipe(stack_name.clone())
+        .await
+        .ok()
+        .flatten();
+    let all_identities = redstage_store::list_identities(stack_name.clone())
+        .await
+        .unwrap_or_default();
+    let has_otp_capture = recipe
+        .as_ref()
+        .and_then(|r| r.otp_source.as_ref())
+        .is_some_and(|o| !o.docker_container.trim().is_empty());
+
+    let _ = app.events.send(format!(
+        "[AUTOPILOT] Démarrage sur {stack_name} (max {max_steps} étapes) · « {} »",
+        redstage_core::redact_inline(&goal.chars().take(110).collect::<String>())
+    ));
+
+    let mut history: Vec<String> = Vec::new();
+    let mut captured_otp: Option<String> = None;
+
+    for step in 1..=max_steps {
+        let _ = ui_tx.send(
+            json!({
+                "autopilot": {
+                    "running": true,
+                    "step": step,
+                    "maxSteps": max_steps,
+                    "status": format!("Étape {step}/{max_steps} · Lecture de l'écran…")
+                }
+            })
+            .to_string(),
+        );
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *dom_slot.lock().await = Some(tx);
+        if auto_cmd_tx.send(r#"{"cmd":"inspect_dom"}"#.into()).is_err() {
+            return;
+        }
+        let Ok(Ok(dom)) = tokio::time::timeout(Duration::from_secs(10), rx).await else {
+            let _ = ui_tx.send(
+                json!({"autopilot":{"running":false,"error":"Impossible d'inspecter le DOM de la page."}})
+                    .to_string(),
+            );
+            return;
+        };
+
+        let actor_idx = dom.get("actor").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let is_admin = actor_idx == 0 && has_admin_slot;
+        let actor_role = if is_admin { "admin" } else { "user" };
+        let identity = if is_admin {
+            all_identities.iter().find(|i| {
+                matches!(
+                    i.role.to_lowercase().as_str(),
+                    "admin" | "superadmin" | "privileged" | "staff"
+                )
+            })
+        } else {
+            all_identities
+                .iter()
+                .filter(|i| {
+                    !matches!(
+                        i.role.to_lowercase().as_str(),
+                        "admin" | "superadmin" | "privileged" | "staff"
+                    )
+                })
+                .nth(actor_idx.saturating_sub(usize::from(has_admin_slot)))
+                .or_else(|| all_identities.first())
+        };
+
+        let mut placeholders = Vec::new();
+        if let Some(id) = identity {
+            placeholders.push("{{identifier}}".into());
+            placeholders.push("{{label}}".into());
+            for k in id.credentials.keys() {
+                if k == "totpSecret" || k == "totp" {
+                    placeholders.push("{{totp}}".into());
+                } else {
+                    placeholders.push(format!("{{{{cred.{k}}}}}"));
+                }
+            }
+        } else {
+            placeholders.push("{{identifier}}".into());
+            placeholders.push("{{label}}".into());
+        }
+        if captured_otp.is_some() {
+            placeholders.push("{{otp}}".into());
+        }
+
+        let _ = ui_tx.send(
+            json!({
+                "autopilot": {
+                    "running": true,
+                    "step": step,
+                    "maxSteps": max_steps,
+                    "status": format!("Étape {step}/{max_steps} · Décision IA (agy)…")
+                }
+            })
+            .to_string(),
+        );
+
+        let decision = match redstage_ai::decide_browser_action(
+            &app.project,
+            &goal,
+            actor_role,
+            &dom,
+            &history,
+            &placeholders,
+            has_otp_capture,
+            &creds,
+        )
+        .await
+        {
+            Ok(d) => d,
+            Err(err) => {
+                let msg = redstage_core::redact_inline(&err.to_string());
+                let _ = app
+                    .events
+                    .send(format!("[AUTOPILOT] Erreur IA étape {step} : {msg}"));
+                let _ = ui_tx.send(json!({"autopilot":{"running":false,"error":msg}}).to_string());
+                return;
+            }
+        };
+
+        let reason = if decision.reason.is_empty() {
+            decision.action.clone()
+        } else {
+            decision.reason.clone()
+        };
+        let _ = app.events.send(format!(
+            "[AUTOPILOT] Étape {step}/{max_steps} ({}) · {reason}",
+            decision.action
+        ));
+        let _ = ui_tx.send(
+            json!({
+                "autopilot": {
+                    "running": true,
+                    "step": step,
+                    "maxSteps": max_steps,
+                    "status": format!("Étape {step}/{max_steps} · {reason}")
+                }
+            })
+            .to_string(),
+        );
+
+        let before_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+            - 2;
+
+        match decision.action.as_str() {
+            "done" => {
+                let _ = ui_tx.send(
+                    json!({
+                        "autopilot": {
+                            "running": false,
+                            "done": true,
+                            "step": step,
+                            "maxSteps": max_steps,
+                            "status": format!("Mission terminée : {reason}")
+                        }
+                    })
+                    .to_string(),
+                );
+                return;
+            }
+            "fill" => {
+                if let Some(el_id) = decision.element_id {
+                    let raw_val = decision.value.unwrap_or_default();
+                    let mut val = raw_val.clone();
+                    let mut masked = false;
+                    let fallback_ident = format!("bot-{:03}@redstage.local", actor_idx + 1);
+                    let fallback_label = format!("bot_{:03}", actor_idx + 1);
+                    let ident_str = identity
+                        .map(|i| i.identifier.as_str())
+                        .unwrap_or(&fallback_ident);
+                    let label_str = identity
+                        .map(|i| i.label.as_str())
+                        .unwrap_or(&fallback_label);
+                    val = val.replace("{{identifier}}", ident_str);
+                    val = val.replace("{{email}}", ident_str);
+                    val = val.replace("{{label}}", label_str);
+                    val = val.replace("{{username}}", label_str);
+                    if let Some(otp) = captured_otp.as_deref()
+                        && val.contains("{{otp}}")
+                    {
+                        val = val.replace("{{otp}}", otp);
+                        masked = true;
+                    }
+                    if let Some(id) = identity {
+                        if val.contains("{{totp}}")
+                            && let Some(sec) = id
+                                .credentials
+                                .get("totpSecret")
+                                .or_else(|| id.credentials.get("totp"))
+                            && let Ok(code) =
+                                redstage_swarm::generate_totp(sec, (before_unix + 2).max(0) as u64)
+                        {
+                            val = val.replace("{{totp}}", &code);
+                            masked = true;
+                        }
+                        for (k, v) in &id.credentials {
+                            let tag = format!("{{{{cred.{k}}}}}");
+                            if val.contains(&tag) {
+                                val = val.replace(&tag, v);
+                                masked = true;
+                            }
+                        }
+                    }
+                    let cmd = json!({
+                        "cmd": "fill_el",
+                        "id": el_id,
+                        "value": val,
+                        "submit": decision.submit,
+                        "masked": masked
+                    });
+                    let _ = auto_cmd_tx.send(cmd.to_string());
+                }
+            }
+            "click" => {
+                if let Some(el_id) = decision.element_id {
+                    let cmd = json!({
+                        "cmd": "click_el",
+                        "id": el_id,
+                        "label": decision.label.clone().unwrap_or_else(|| reason.clone())
+                    });
+                    let _ = auto_cmd_tx.send(cmd.to_string());
+                }
+            }
+            "select" => {
+                if let (Some(el_id), Some(val)) = (decision.element_id, decision.value) {
+                    let _ = auto_cmd_tx
+                        .send(json!({"cmd":"select_el","id":el_id,"value":val}).to_string());
+                }
+            }
+            "scroll" => {
+                let dy = decision.scroll_y.unwrap_or(420);
+                let _ = auto_cmd_tx.send(json!({"cmd":"scroll","dy":dy}).to_string());
+            }
+            "goto" => {
+                if let Some(u) = decision.url {
+                    let _ = auto_cmd_tx.send(json!({"cmd":"goto","url":u}).to_string());
+                }
+            }
+            "switch_actor" => {
+                let idx = decision.actor_index.unwrap_or(0);
+                let _ = auto_cmd_tx.send(json!({"cmd":"actor","index":idx}).to_string());
+            }
+            _ => {}
+        }
+
+        if decision.wait_for_otp
+            && let Some(otp_cfg) = recipe.as_ref().and_then(|r| r.otp_source.as_ref())
+            && !otp_cfg.docker_container.trim().is_empty()
+        {
+            let ident_match = identity.map(|i| i.identifier.as_str()).unwrap_or("");
+            let _ = ui_tx.send(
+                json!({
+                    "autopilot": {
+                        "running": true,
+                        "step": step,
+                        "maxSteps": max_steps,
+                        "status": format!("Étape {step}/{max_steps} · Capture OTP Docker en cours…")
+                    }
+                })
+                .to_string(),
+            );
+            if let Ok(code) = redstage_docker::wait_for_dev_otp(
+                &otp_cfg.docker_container,
+                ident_match,
+                &otp_cfg.regex,
+                before_unix,
+                otp_cfg.timeout_secs,
+            )
+            .await
+            {
+                captured_otp = Some(code);
+                let _ = app.events.send(
+                    "[AUTOPILOT] Code OTP dev capturé automatiquement en mémoire (masqué).".into(),
+                );
+                history.push(format!("Step {step}: {reason} (OTP capturé)"));
+            } else {
+                history.push(format!("Step {step}: {reason} (OTP non reçu)"));
+            }
+        } else {
+            history.push(format!("Step {step}: {} -> {reason}", decision.action));
+        }
+
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+    }
+
+    let _ = ui_tx.send(
+        json!({
+            "autopilot": {
+                "running": false,
+                "done": true,
+                "step": max_steps,
+                "maxSteps": max_steps,
+                "status": format!("Autopilot terminé ({max_steps} étapes exécutées).")
+            }
+        })
+        .to_string(),
+    );
 }

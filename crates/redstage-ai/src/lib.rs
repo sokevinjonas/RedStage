@@ -820,6 +820,93 @@ pub async fn infer_auth_recipe(
     Ok(recipe)
 }
 
+#[derive(Deserialize, Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserActionDecision {
+    /// One of: `fill`, `click`, `select`, `scroll`, `goto`, `switch_actor`, `wait`, `done`.
+    pub action: String,
+    #[serde(default)]
+    pub element_id: Option<u32>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub submit: bool,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub scroll_y: Option<i32>,
+    #[serde(default)]
+    pub actor_index: Option<usize>,
+    /// True if clicking/submitting this element triggers a dev OTP log that RedStage should intercept in Docker.
+    #[serde(default)]
+    pub wait_for_otp: bool,
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// Autonomous Playwright AI Pilot decision engine powered by Antigravity (`agy`).
+/// Receives ONLY redacted DOM metadata + placeholder names (ZERO raw passwords/tokens/OTPs).
+#[allow(clippy::too_many_arguments)]
+pub async fn decide_browser_action(
+    project: &Project,
+    goal: &str,
+    actor_role: &str,
+    dom_snapshot: &Value,
+    history: &[String],
+    available_placeholders: &[String],
+    has_otp_capture: bool,
+    creds: &AiCredentials,
+) -> Result<BrowserActionDecision> {
+    ensure!(
+        project.cli.allowlist.iter().any(|s| s == "gemini-plan"),
+        "Fournisseur IA désactivé"
+    );
+    let safe_goal = redact_inline(goal);
+    let safe_dom = redact_inline(&serde_json::to_string(dom_snapshot)?);
+    let safe_hist: Vec<String> = history
+        .iter()
+        .rev()
+        .take(10)
+        .rev()
+        .map(|h| redact_inline(h))
+        .collect();
+
+    let ai_prompt = format!(
+        "You are RedStage Autonomous Browser Agent piloting a live Playwright browser.\n\
+         User goal (French): {safe_goal}\n\
+         Current actor role: {actor_role}\n\
+         Docker dev OTP capture available: {has_otp_capture}\n\
+         Safe placeholders you can put inside `value` (RedStage substitutes them locally without exposing secrets): {available_placeholders:?}\n\
+         Recent actions already executed: {safe_hist:?}\n\
+         Current visible page DOM snapshot JSON: {safe_dom}\n\n\
+         Choose the SINGLE best next browser action to progress toward the user goal.\n\
+         Rules:\n\
+         - NEVER click destructive buttons (delete/purge/revoke) unless explicitly requested in the goal.\n\
+         - Prefer `fill` on inputs before `click` on submit buttons. Use safe placeholders like `{{{{identifier}}}}`, `{{{{otp}}}}`, `{{{{totp}}}}`, `{{{{cred.password}}}}`, `{{{{cred.pin}}}}`, or `{{{{label}}}}` when filling auth forms.\n\
+         - If clicking a button requests an e-mail OTP code and `Docker dev OTP capture available` is true, set `\"waitForOtp\": true` so RedStage automatically catches `{{{{otp}}}}` for your next turn.\n\
+         - If the goal is achieved, or no further meaningful UI action is needed, return `\"action\": \"done\"`.\n\
+         - If the current actor page is an error/unreachable page or you need to act on another actor tab (`actorCount > 1`), use `switch_actor` with `actorIndex`.\n\
+         Return STRICTLY one valid JSON object (no markdown fences) with keys:\n\
+         {{\"action\":\"fill|click|select|scroll|goto|switch_actor|wait|done\",\"elementId\":null|int,\"label\":null|string,\"value\":null|string,\"submit\":false,\"url\":null|string,\"scrollY\":null|int,\"actorIndex\":null|int,\"waitForOtp\":false,\"reason\":\"short French explanation\"}}"
+    );
+
+    let raw = invoke_agy_raw(&ai_prompt, creds).await?;
+    let mut decision: BrowserActionDecision =
+        serde_json::from_str(&raw).context("Décision Autopilot IA invalide")?;
+    decision.action = decision.action.trim().to_lowercase();
+    if decision.action == "goto"
+        && let Some(ref u) = decision.url
+    {
+        Scope::local_only(60).check(u).with_context(|| {
+            format!("Navigation IA refusée par Scope Guard hors localhost : {u}")
+        })?;
+    }
+    decision.reason = redact_inline(&decision.reason);
+    Ok(decision)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -76,7 +76,11 @@ type CommandItem =
   | { cmd: "bot_explore" }
   | { cmd: "aria" }
   | { cmd: "record_start" }
-  | { cmd: "record_stop" };
+  | { cmd: "record_stop" }
+  | { cmd: "inspect_dom" }
+  | { cmd: "click_el"; id: number; label?: string }
+  | { cmd: "fill_el"; id: number; value: string; submit?: boolean; masked?: boolean }
+  | { cmd: "select_el"; id: number; value: string };
 
 const queue: CommandItem[] = [];
 const recorded: RecordedStep[] = [];
@@ -137,6 +141,37 @@ inputs.on("line", (rawLine) => {
         queue.push({ cmd: "record_start" });
       } else if (cmd === "record_stop") {
         queue.push({ cmd: "record_stop" });
+      } else if (cmd === "inspect_dom") {
+        queue.push({ cmd: "inspect_dom" });
+      } else if (cmd === "click_el") {
+        const id = Number(msg.id);
+        if (Number.isInteger(id) && id >= 1 && id <= 100) {
+          queue.push({
+            cmd: "click_el",
+            id,
+            label: typeof msg.label === "string" ? msg.label.slice(0, 80) : undefined,
+          });
+        }
+      } else if (cmd === "fill_el") {
+        const id = Number(msg.id);
+        if (Number.isInteger(id) && id >= 1 && id <= 100) {
+          queue.push({
+            cmd: "fill_el",
+            id,
+            value: String(msg.value ?? "").slice(0, 300),
+            submit: Boolean(msg.submit),
+            masked: Boolean(msg.masked),
+          });
+        }
+      } else if (cmd === "select_el") {
+        const id = Number(msg.id);
+        if (Number.isInteger(id) && id >= 1 && id <= 100) {
+          queue.push({
+            cmd: "select_el",
+            id,
+            value: String(msg.value ?? "").slice(0, 120),
+          });
+        }
       }
       return;
     } catch {
@@ -543,6 +578,178 @@ async function runLiveMode(browser: Awaited<ReturnType<typeof chromium.launch>>,
         } catch (err) {
           send({ log: `[BOT-${selected}] Explore erreur: ${redactText(String(err)).slice(0, 100)}` });
         }
+      } else if (item.cmd === "inspect_dom") {
+        try {
+          const snapshot = await page.evaluate(() => {
+            document
+              .querySelectorAll("[data-rs-id]")
+              .forEach((n) => n.removeAttribute("data-rs-id"));
+            const nodes = Array.from(
+              document.querySelectorAll<HTMLElement>(
+                "a[href], button, input, textarea, select, [role='button'], [role='tab'], [role='menuitem'], [role='link'], [contenteditable='true']",
+              ),
+            );
+            const elements: Array<Record<string, unknown>> = [];
+            let nextId = 1;
+            for (const el of nodes) {
+              if (elements.length >= 45) break;
+              const style = window.getComputedStyle(el);
+              if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
+                continue;
+              }
+              const rect = el.getBoundingClientRect();
+              if (rect.width < 8 || rect.height < 8) continue;
+              const id = nextId++;
+              el.setAttribute("data-rs-id", String(id));
+              const tag = el.tagName.toLowerCase();
+              const inp = el as HTMLInputElement;
+              const inputType = tag === "input" ? (inp.type || "text").toLowerCase() : "";
+              const isSecret = inputType === "password";
+              const labelText =
+                (el.getAttribute("aria-label") ||
+                  el.innerText ||
+                  inp.placeholder ||
+                  el.getAttribute("title") ||
+                  "")
+                  .replace(/\s+/g, " ")
+                  .trim()
+                  .slice(0, 80);
+              const options =
+                tag === "select"
+                  ? Array.from((el as HTMLSelectElement).options)
+                      .slice(0, 12)
+                      .map((o) => o.value || o.text)
+                  : undefined;
+              elements.push({
+                id,
+                tag,
+                type: inputType || undefined,
+                text: labelText,
+                placeholder: (inp.placeholder || "").slice(0, 60) || undefined,
+                name: (el.getAttribute("name") || el.id || "").slice(0, 50) || undefined,
+                value:
+                  tag === "input" || tag === "textarea" || tag === "select"
+                    ? isSecret
+                      ? inp.value
+                        ? "***"
+                        : ""
+                      : String(inp.value || "").slice(0, 60)
+                    : undefined,
+                disabled: Boolean((el as HTMLButtonElement).disabled),
+                options,
+              });
+            }
+            const pageText = (document.body?.innerText || "")
+              .replace(/\s+/g, " ")
+              .trim()
+              .slice(0, 650);
+            return { pageText, elements };
+          });
+          const title = await page.title().catch(() => "");
+          send({
+            domSnapshot: {
+              actor: selected,
+              actorCount: count,
+              url: page.url(),
+              title: redactText(title),
+              pageTextSummary: redactText(snapshot.pageText),
+              elements: snapshot.elements,
+            },
+          });
+        } catch (err) {
+          send({
+            domSnapshot: {
+              actor: selected,
+              actorCount: count,
+              url: page.url(),
+              title: "",
+              pageTextSummary: "Erreur inspection DOM: " + redactText(String(err)).slice(0, 100),
+              elements: [],
+            },
+          });
+        }
+      } else if (item.cmd === "click_el") {
+        try {
+          const loc = page.locator(`[data-rs-id="${item.id}"]`).first();
+          await loc.scrollIntoViewIfNeeded({ timeout: 3000 }).catch(() => {});
+          await loc
+            .evaluate((el: HTMLElement) => {
+              el.style.outline = "3px solid #c81e3a";
+              el.style.outlineOffset = "2px";
+            })
+            .catch(() => {});
+          await page.waitForTimeout(180);
+          await loc.click({ timeout: 5000 });
+          await loc
+            .evaluate((el: HTMLElement) => {
+              el.style.outline = "";
+              el.style.outlineOffset = "";
+            })
+            .catch(() => {});
+          const desc = item.label || `#${item.id}`;
+          pushRecorded(
+            selected,
+            "autopilot_click",
+            desc,
+            page.url(),
+            `await page.getByText(${JSON.stringify(desc)}).first().click();`,
+          );
+          send({ log: `[AUTOPILOT] Acteur ${selected} · Clic → ${desc}` });
+        } catch (err) {
+          send({
+            log: `[AUTOPILOT] Acteur ${selected} · Échec clic #${item.id} : ${redactText(String(err)).slice(0, 110)}`,
+          });
+        }
+      } else if (item.cmd === "fill_el") {
+        try {
+          const loc = page.locator(`[data-rs-id="${item.id}"]`).first();
+          await loc.scrollIntoViewIfNeeded({ timeout: 3000 }).catch(() => {});
+          await loc
+            .evaluate((el: HTMLElement) => {
+              el.style.outline = "3px solid #c81e3a";
+              el.style.outlineOffset = "2px";
+            })
+            .catch(() => {});
+          await loc.fill(item.value, { timeout: 5000 });
+          if (item.submit) {
+            await loc.press("Enter").catch(() => {});
+          }
+          await page.waitForTimeout(180);
+          await loc
+            .evaluate((el: HTMLElement) => {
+              el.style.outline = "";
+              el.style.outlineOffset = "";
+            })
+            .catch(() => {});
+          const safeVal = item.masked ? "***REDACTED***" : redactText(item.value);
+          pushRecorded(
+            selected,
+            "autopilot_fill",
+            `#${item.id}`,
+            page.url(),
+            `await page.locator('[data-rs-id="${item.id}"]').fill(${JSON.stringify(safeVal)});`,
+            safeVal,
+          );
+          send({
+            log: `[AUTOPILOT] Acteur ${selected} · Saisie #${item.id} → "${safeVal}"`,
+          });
+        } catch (err) {
+          send({
+            log: `[AUTOPILOT] Acteur ${selected} · Échec saisie #${item.id} : ${redactText(String(err)).slice(0, 110)}`,
+          });
+        }
+      } else if (item.cmd === "select_el") {
+        try {
+          const loc = page.locator(`[data-rs-id="${item.id}"]`).first();
+          await loc.selectOption(item.value, { timeout: 5000 });
+          send({
+            log: `[AUTOPILOT] Acteur ${selected} · Sélection #${item.id} → "${redactText(item.value)}"`,
+          });
+        } catch (err) {
+          send({
+            log: `[AUTOPILOT] Acteur ${selected} · Échec sélection #${item.id} : ${redactText(String(err)).slice(0, 110)}`,
+          });
+        }
       }
       lastFrame = 0; // force immediate frame refresh after action
     }
@@ -552,7 +759,7 @@ async function runLiveMode(browser: Awaited<ReturnType<typeof chromium.launch>>,
       try {
         const { data } = await sessions[showing].send("Page.captureScreenshot", {
           format: "jpeg",
-          quality: 68,
+          quality: 82,
         });
         const vp = pages[showing].viewportSize() ?? { width: 1280, height: 800 };
         const curUrl = pages[showing].url();
