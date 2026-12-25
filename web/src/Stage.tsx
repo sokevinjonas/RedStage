@@ -81,6 +81,7 @@ type CompiledMission = {
   projectName: string;
   summary: string;
   liveGoal?: string;
+  needsAdmin?: boolean;
   actors: number;
   heroes: number;
   days: number;
@@ -104,6 +105,7 @@ type PersistedStageState = {
   aiSuggestions?: AiSuggestion[];
   targetUrl?: string;
   adminUrl?: string;
+  includeAdmin?: boolean;
   liveHeroes?: number;
   autoStartAutopilot?: boolean;
 };
@@ -173,7 +175,10 @@ export function Stage({
   const [adminUrl, setAdminUrl] = useState(
     initial.adminUrl ?? "http://127.0.0.1:5173/",
   );
-  const [liveHeroes, setLiveHeroes] = useState(initial.liveHeroes ?? 2);
+  const [includeAdmin, setIncludeAdmin] = useState(
+    initial.includeAdmin ?? false,
+  );
+  const [liveHeroes, setLiveHeroes] = useState(initial.liveHeroes ?? 1);
   const [showSettings, setShowSettings] = useState(false);
   const [navUrl, setNavUrl] = useState(
     "http://127.0.0.1:8090/verify/LIG-2026-TEST",
@@ -228,7 +233,8 @@ export function Stage({
     setSelectedSuggestIds([]);
     setTargetUrl(saved.targetUrl ?? "http://127.0.0.1:8090/");
     setAdminUrl(saved.adminUrl ?? "http://127.0.0.1:5173/");
-    setLiveHeroes(saved.liveHeroes ?? 2);
+    setIncludeAdmin(saved.includeAdmin ?? false);
+    setLiveHeroes(saved.liveHeroes ?? 1);
   }, [stack]);
 
   // Persist mission state automatically to localStorage per stack
@@ -241,6 +247,7 @@ export function Stage({
         aiSuggestions,
         targetUrl,
         adminUrl,
+        includeAdmin,
         liveHeroes,
         autoStartAutopilot,
       };
@@ -256,6 +263,7 @@ export function Stage({
     aiSuggestions,
     targetUrl,
     adminUrl,
+    includeAdmin,
     liveHeroes,
     autoStartAutopilot,
   ]);
@@ -546,7 +554,8 @@ export function Stage({
       }
       setAiMission(data);
       if (data.liveGoal) setLiveGoal(data.liveGoal);
-      setLiveHeroes(Math.max(1, Math.min(5, data.heroes || 2)));
+      setIncludeAdmin(Boolean(data.needsAdmin));
+      setLiveHeroes(Math.max(1, Math.min(5, data.heroes || 1)));
       if (data.days > 0) setTimewarpDays(data.days);
     } catch {
       setMessage("Erreur réseau lors de la génération du plan.");
@@ -644,7 +653,7 @@ export function Stage({
       days: "0",
       targetUrl: targetUrl.trim(),
     });
-    if (adminUrl.trim()) qs.set("adminUrl", adminUrl.trim());
+    if (includeAdmin && adminUrl.trim()) qs.set("adminUrl", adminUrl.trim());
 
     const ws = new WebSocket(
       "ws://" + location.host + "/ws/stage?" + qs.toString(),
@@ -1314,7 +1323,9 @@ export function Stage({
                     aria-pressed={current?.actor === i}
                     onClick={() => sendRaw({ cmd: "actor", index: i })}
                   >
-                    {i === 0 ? (adminUrl ? "Admin" : "Acteur 0") : "Bot " + i}
+                    {i === 0 && includeAdmin && adminUrl.trim()
+                      ? "Admin"
+                      : `Joueur ${includeAdmin && adminUrl.trim() ? i : i + 1}`}
                   </button>
                 ))}
               </div>
@@ -1406,10 +1417,11 @@ export function Stage({
                 disabled={live}
                 onClick={() => {
                   setTargetUrl("http://127.0.0.1:8090/");
-                  setAdminUrl("http://127.0.0.1:5173/");
+                  setIncludeAdmin(false);
+                  setLiveHeroes(1);
                 }}
               >
-                Landing + Admin
+                Landing (:8090)
               </button>
               <button
                 type="button"
@@ -1417,10 +1429,24 @@ export function Stage({
                 disabled={live}
                 onClick={() => {
                   setTargetUrl("http://127.0.0.1:8080/");
-                  setAdminUrl("http://127.0.0.1:5173/");
+                  setIncludeAdmin(false);
+                  setLiveHeroes(1);
                 }}
               >
                 App Web (:8080)
+              </button>
+              <button
+                type="button"
+                className="miniBtn"
+                disabled={live}
+                onClick={() => {
+                  setTargetUrl("http://127.0.0.1:8090/");
+                  setAdminUrl("http://127.0.0.1:5173/");
+                  setIncludeAdmin(true);
+                  setLiveHeroes((n) => Math.max(2, n));
+                }}
+              >
+                Admin + Public
               </button>
               <label className="stripInlineField">
                 Acteurs
@@ -1432,6 +1458,15 @@ export function Stage({
                   disabled={live}
                   onChange={(e) => setLiveHeroes(Number(e.target.value) || 1)}
                 />
+              </label>
+              <label className="stripCheck">
+                <input
+                  type="checkbox"
+                  checked={includeAdmin}
+                  disabled={live}
+                  onChange={(e) => setIncludeAdmin(e.target.checked)}
+                />
+                Acteur Admin
               </label>
               <label className="stripCheck">
                 <input
@@ -1448,7 +1483,7 @@ export function Stage({
                 onClick={() => setShowSettings((v) => !v)}
               >
                 <SlidersHorizontal />
-                {showSettings ? "Masquer réglages" : "URLs & Time-Warp"}
+                {showSettings ? "Masquer" : "URLs & Time-Warp"}
               </button>
             </div>
           )}
@@ -1569,7 +1604,10 @@ export function Stage({
                 <strong>Moniteur Playwright prêt ({liveHeroes} acteur{liveHeroes > 1 ? "s" : ""})</strong>
                 <p>
                   Clique sur <strong>Lancer</strong> dans la barre ci-dessus
-                  pour ouvrir tes applications locales ({adminUrl || targetUrl})
+                  pour ouvrir{" "}
+                  <code>
+                    {includeAdmin && adminUrl.trim() ? adminUrl : targetUrl}
+                  </code>{" "}
                   en direct. Avec <strong>Autopilot IA auto</strong> activé, le
                   bot pilote l’interface tout seul.
                 </p>

@@ -1343,7 +1343,7 @@ header .headActions {
   position: fixed;
   right: 20px;
   bottom: 20px;
-  z-index: 88;
+  z-index: 120;
   display: flex;
   align-items: center;
   gap: 12px;

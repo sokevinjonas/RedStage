@@ -76,6 +76,8 @@ pub struct CompiledMission {
     pub summary: String,
     #[serde(default)]
     pub live_goal: String,
+    #[serde(default)]
+    pub needs_admin: bool,
     pub actors: u16,
     pub heroes: u8,
     pub days: u8,
@@ -463,6 +465,8 @@ pub async fn compile_mission(
         summary: String,
         #[serde(default)]
         live_goal: String,
+        #[serde(default)]
+        needs_admin: bool,
         actors: u16,
         heroes: u8,
         days: u8,
@@ -545,7 +549,8 @@ pub async fn compile_mission(
          User mission in French: {safe_user_prompt}\n\n\
          Generate an actionable step-by-step simulation plan AND a real executable `suggestedPipeline` JSON object (no markdown fences) with exact keys:\n\
          - summary (concise French summary string)\n\
-         - liveGoal (short concrete French UI instruction specifically for the Playwright Live browser to verify visually on screen — distinct from bulk API bot creation! e.g. \"Ouvrir l'interface admin ou publique, vérifier l'affichage des éléments créés, la navigation et l'absence d'erreurs UI\")\n\
+         - needsAdmin (boolean: true ONLY if the user prompt explicitly mentions admin / back-office / staff / moderation actions; MUST be false if the prompt only describes player/client/public actions!)\n\
+         - liveGoal (short concrete French UI instruction specifically for the Playwright Live browser to verify visually on screen — distinct from bulk API bot creation! CRITICAL: NEVER confuse an `admin` container port like `:5173` on an `*-admin-*` container with the regular player/client web app! If `needsAdmin` is false, DO NOT tell Playwright to open an admin port; describe the user/client/public UI checks directly)\n\
          - actors (integer 1..500)\n\
          - heroes (integer 1..5)\n\
          - days (integer 0..30)\n\
@@ -615,6 +620,7 @@ pub async fn compile_mission(
         project_name: digest.project_name,
         summary: redact_inline(&parsed.summary),
         live_goal,
+        needs_admin: parsed.needs_admin,
         actors,
         heroes,
         days,

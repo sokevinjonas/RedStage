@@ -938,7 +938,17 @@ async fn run_autopilot_loop(
         };
         let has_actor_identity = identity.is_some();
 
-        // Guard: NEVER invent fake credentials on an Admin login screen when no admin profile exists!
+        // Guard 1: If the targeted local port is closed/unreachable, stop immediately with a clear French message!
+        if page_text_lower.contains("service inaccessible sur cet acteur") && actor_count <= 1 {
+            let msg = "Le service local ciblé ne répond pas (port fermé ou application client non démarrée). Démarre ton serveur local ou sélectionne un port actif dans « URLs & Time-Warp ».";
+            let _ = app
+                .events
+                .send(format!("[AUTOPILOT] Arrêt préventif · {msg}"));
+            let _ = ui_tx.send(json!({"autopilot":{"running":false,"error":msg}}).to_string());
+            return;
+        }
+
+        // Guard 2: NEVER invent fake credentials on an Admin login screen when no admin profile exists!
         let looks_like_login = page_text_lower.contains("connexion")
             || page_text_lower.contains("se connecter")
             || page_text_lower.contains("sign in")
