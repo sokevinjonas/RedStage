@@ -74,6 +74,8 @@ pub struct CompiledMission {
     pub provider: String,
     pub project_name: String,
     pub summary: String,
+    #[serde(default)]
+    pub live_goal: String,
     pub actors: u16,
     pub heroes: u8,
     pub days: u8,
@@ -215,6 +217,22 @@ fn is_valid_provider(provider: &str) -> bool {
     matches!(provider, "" | "agy" | "agy-cli")
 }
 
+/// Strictly detects real Antigravity CLI authentication failures.
+/// NEVER treats a successful (`exit 0`) JSON payload mentioning the word "login" as an auth failure.
+fn is_agy_auth_failure(success: bool, stderr: &str, stdout: &str) -> bool {
+    if success {
+        return false;
+    }
+    let combined = format!("{stderr}\n{stdout}").to_lowercase();
+    combined.contains("not authenticated")
+        || combined.contains("unauthenticated")
+        || combined.contains("sign in")
+        || combined.contains("please log in")
+        || combined.contains("please login")
+        || combined.contains("auth required")
+        || combined.contains("continue with google")
+}
+
 /// Calls Antigravity CLI (`agy`) in non-interactive JSON mode using the user's signed-in Google account.
 pub async fn invoke_agy_raw(prompt_text: &str, creds: &AiCredentials) -> Result<String> {
     let bin = creds
@@ -247,7 +265,7 @@ pub async fn invoke_agy_raw(prompt_text: &str, creds: &AiCredentials) -> Result<
 
     let mut cmd = tokio::process::Command::new(bin);
     let output = tokio::time::timeout(
-        Duration::from_secs(100),
+        Duration::from_secs(115),
         cmd.current_dir(std::env::temp_dir())
             .stdin(Stdio::null())
             .args([
@@ -255,7 +273,7 @@ pub async fn invoke_agy_raw(prompt_text: &str, creds: &AiCredentials) -> Result<
                 "json",
                 "--disable-slash-commands",
                 "--print-timeout",
-                "90s",
+                "100s",
                 "--model",
                 &model,
                 &print_arg,
@@ -264,16 +282,11 @@ pub async fn invoke_agy_raw(prompt_text: &str, creds: &AiCredentials) -> Result<
             .output(),
     )
     .await
-    .context("Délai dépassé sur Antigravity CLI (100 s)")??;
+    .context("Délai dépassé sur Antigravity CLI (115 s)")??;
 
     let stdout_str = String::from_utf8_lossy(&output.stdout);
     let stderr_str = String::from_utf8_lossy(&output.stderr);
-    let combined_lower = format!("{stdout_str}\n{stderr_str}").to_lowercase();
-    if combined_lower.contains("sign in")
-        || combined_lower.contains("not authenticated")
-        || combined_lower.contains("unauthenticated")
-        || combined_lower.contains("login")
-    {
+    if is_agy_auth_failure(output.status.success(), &stderr_str, &stdout_str) {
         bail!(
             "AUTH_REQUIRED:agy:Session Google Antigravity requise — lance `agy` dans un terminal pour te connecter"
         );
@@ -369,16 +382,17 @@ pub async fn suggest_missions(
     let digest_json = serde_json::to_string(&digest)?;
     let prompt = format!(
         "You are RedStage AI Director. Based ONLY on this redacted project context JSON: {digest_json}\n\
-         Propose 4 precise, domain-specific French QA / live multi-bot simulation / security mission prompts tailored to this exact project.\n\
-         Return ONLY a valid JSON array of 4 objects without markdown fences, with exact keys:\n\
-         - id (short slug string)\n\
-         - category (one of: lifecycle, race, realtime, security)\n\
-         - title (short French title, max 75 chars)\n\
-         - prompt (detailed French multi-step user prompt, 120-260 chars)\n\
-         - actors (integer 10..500)\n\
-         - heroes (integer 2..5)\n\
+         Propose EXACTLY 12 diverse, precise, domain-specific French QA / live multi-bot simulation / UI Playwright / security mission prompts tailored to this exact project.\n\
+         Spread them across all 5 categories (`lifecycle`, `race`, `realtime`, `ui`, `security`) so the user can pick 1 or combine several into a single complete mission.\n\
+         Return ONLY a valid JSON array of 12 objects without markdown fences, with exact keys:\n\
+         - id (short unique slug string)\n\
+         - category (one of: lifecycle, race, realtime, ui, security)\n\
+         - title (short French title, max 72 chars)\n\
+         - prompt (clear actionable French instruction ready to execute or combine, 100-220 chars)\n\
+         - actors (integer 1..500)\n\
+         - heroes (integer 1..5)\n\
          - days (integer 0..14)\n\
-         - modules (array of 2..4 short tags like Playwright, Swarm, Time-Warp, Race, Pentest)."
+         - modules (array of 2..4 short tags like Playwright, Swarm, Time-Warp, Race, Pentest, GraphQL, WS)."
     );
     let raw = invoke_agy_raw(&prompt, creds).await?;
     let list: Vec<MissionSuggestion> =
@@ -389,7 +403,7 @@ pub async fn suggest_missions(
     );
     Ok(list
         .into_iter()
-        .take(6)
+        .take(12)
         .map(|mut s| {
             s.actors = s.actors.clamp(1, 500);
             s.heroes = s.heroes.clamp(1, 5);
@@ -435,8 +449,8 @@ pub async fn compile_mission(
         "Seul Antigravity (agy · Compte Google) est actif."
     );
     ensure!(
-        !prompt.trim().is_empty() && prompt.len() <= 2000,
-        "Décris ta mission (1 à 2000 caractères)"
+        !prompt.trim().is_empty() && prompt.len() <= 4000,
+        "Décris ta mission (1 à 4000 caractères)"
     );
     ensure!(
         project.cli.allowlist.iter().any(|s| s == "gemini-plan"),
@@ -447,6 +461,8 @@ pub async fn compile_mission(
     #[serde(rename_all = "camelCase")]
     struct AiCompiledPayload {
         summary: String,
+        #[serde(default)]
+        live_goal: String,
         actors: u16,
         heroes: u8,
         days: u8,
@@ -529,6 +545,7 @@ pub async fn compile_mission(
          User mission in French: {safe_user_prompt}\n\n\
          Generate an actionable step-by-step simulation plan AND a real executable `suggestedPipeline` JSON object (no markdown fences) with exact keys:\n\
          - summary (concise French summary string)\n\
+         - liveGoal (short concrete French UI instruction specifically for the Playwright Live browser to verify visually on screen — distinct from bulk API bot creation! e.g. \"Ouvrir l'interface admin ou publique, vérifier l'affichage des éléments créés, la navigation et l'absence d'erreurs UI\")\n\
          - actors (integer 1..500)\n\
          - heroes (integer 1..5)\n\
          - days (integer 0..30)\n\
@@ -575,10 +592,29 @@ pub async fn compile_mission(
             && validate_pipeline_urls(pipe, &scope)
     });
 
+    let live_goal = if !parsed.live_goal.trim().is_empty() {
+        redact_inline(parsed.live_goal.trim())
+    } else {
+        let ui_steps: Vec<String> = phases
+            .iter()
+            .filter(|p| p.kind.eq_ignore_ascii_case("playwright"))
+            .map(|p| format!("{} — {}", p.title, p.detail))
+            .collect();
+        if !ui_steps.is_empty() {
+            ui_steps.join(" ; ")
+        } else {
+            format!(
+                "Vérifier visuellement le résultat dans le navigateur sans erreur UI : {}",
+                redact_inline(&parsed.summary)
+            )
+        }
+    };
+
     Ok(CompiledMission {
         provider: format!("agy ({})", creds.agy_model),
         project_name: digest.project_name,
         summary: redact_inline(&parsed.summary),
+        live_goal,
         actors,
         heroes,
         days,
@@ -854,7 +890,10 @@ pub async fn decide_browser_action(
     project: &Project,
     goal: &str,
     actor_role: &str,
+    has_actor_identity: bool,
+    actor_urls: &[String],
     dom_snapshot: &Value,
+    recent_network_errors: &[String],
     history: &[String],
     available_placeholders: &[String],
     has_otp_capture: bool,
@@ -873,22 +912,34 @@ pub async fn decide_browser_action(
         .rev()
         .map(|h| redact_inline(h))
         .collect();
+    let safe_net_errs: Vec<String> = recent_network_errors
+        .iter()
+        .rev()
+        .take(6)
+        .rev()
+        .map(|e| redact_inline(e))
+        .collect();
+    let safe_actor_urls: Vec<String> = actor_urls.iter().map(|u| redact_inline(u)).collect();
 
     let ai_prompt = format!(
         "You are RedStage Autonomous Browser Agent piloting a live Playwright browser.\n\
-         User goal (French): {safe_goal}\n\
+         User visual goal (French): {safe_goal}\n\
          Current actor role: {actor_role}\n\
+         Configured identity exists in RedStage Secrets for this role: {has_actor_identity}\n\
+         Open browser actor tabs (index -> URL): {safe_actor_urls:?}\n\
          Docker dev OTP capture available: {has_otp_capture}\n\
-         Safe placeholders you can put inside `value` (RedStage substitutes them locally without exposing secrets): {available_placeholders:?}\n\
+         ONLY placeholders you are allowed to emit inside `value` (NEVER invent placeholders outside this list!): {available_placeholders:?}\n\
+         Recent HTTP/GraphQL errors on the page: {safe_net_errs:?}\n\
          Recent actions already executed: {safe_hist:?}\n\
          Current visible page DOM snapshot JSON: {safe_dom}\n\n\
          Choose the SINGLE best next browser action to progress toward the user goal.\n\
-         Rules:\n\
-         - NEVER click destructive buttons (delete/purge/revoke) unless explicitly requested in the goal.\n\
-         - Prefer `fill` on inputs before `click` on submit buttons. Use safe placeholders like `{{{{identifier}}}}`, `{{{{otp}}}}`, `{{{{totp}}}}`, `{{{{cred.password}}}}`, `{{{{cred.pin}}}}`, or `{{{{label}}}}` when filling auth forms.\n\
-         - If clicking a button requests an e-mail OTP code and `Docker dev OTP capture available` is true, set `\"waitForOtp\": true` so RedStage automatically catches `{{{{otp}}}}` for your next turn.\n\
-         - If the goal is achieved, or no further meaningful UI action is needed, return `\"action\": \"done\"`.\n\
-         - If the current actor page is an error/unreachable page or you need to act on another actor tab (`actorCount > 1`), use `switch_actor` with `actorIndex`.\n\
+         CRITICAL RULES:\n\
+         1. If the current page is an authentication/login screen AND `Configured identity exists` is false: DO NOT invent fake emails/passwords and DO NOT fill the form! Either switch to a public actor tab via `switch_actor` if one is open and relevant to the goal, OR return `\"action\": \"done\"` with reason explaining that the {actor_role} account must be configured in Secrets & Clés first.\n\
+         2. NEVER use a placeholder (like `{{{{otp}}}}` or `{{{{totp}}}}`) unless it is explicitly listed in the allowed placeholders list above.\n\
+         3. NEVER click destructive buttons (delete/purge/revoke/logout) unless explicitly requested in the goal.\n\
+         4. NEVER repeat the exact same action on the same elementId if the page URL and text did not change in recent actions — choose a different next action, switch actor, or return `\"action\": \"done\"`.\n\
+         5. Prefer `fill` on empty inputs before `click` on submit buttons. If clicking a button requests an e-mail OTP code and `Docker dev OTP capture available` is true, set `\"waitForOtp\": true` so RedStage catches `{{{{otp}}}}` automatically.\n\
+         6. If the goal is achieved, or cannot be progressed further on these open screens, return `\"action\": \"done\"` with a clear French summary.\n\
          Return STRICTLY one valid JSON object (no markdown fences) with keys:\n\
          {{\"action\":\"fill|click|select|scroll|goto|switch_actor|wait|done\",\"elementId\":null|int,\"label\":null|string,\"value\":null|string,\"submit\":false,\"url\":null|string,\"scrollY\":null|int,\"actorIndex\":null|int,\"waitForOtp\":false,\"reason\":\"short French explanation\"}}"
     );
@@ -966,5 +1017,17 @@ mod tests {
 
         let extracted = extract_json_payload("Loaded...\n```json\n{\"ok\":true}\n```");
         assert_eq!(extracted, "{\"ok\":true}");
+
+        // Successful agy responses mentioning "login" MUST NOT trigger AUTH_REQUIRED!
+        assert!(!is_agy_auth_failure(
+            true,
+            "",
+            r#"{"response":"[{\"title\":\"Test loginWithPin\"}]"}"#
+        ));
+        assert!(is_agy_auth_failure(
+            false,
+            "Error: User is not authenticated. Please sign in.",
+            ""
+        ));
     }
 }

@@ -1064,6 +1064,8 @@ header .headActions {
   font-size: 10.5px;
   text-transform: uppercase;
   letter-spacing: 0.03em;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .stageNotice {
   padding: 9px 12px;
@@ -1488,9 +1490,175 @@ header .headActions {
   border-radius: 12px;
   padding: 20px;
 }
+.modalLarge {
+  max-width: 1040px;
+  height: min(84vh, 780px);
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.modalHeader {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  margin-bottom: 12px;
+}
+.modalLarge .modalHeader {
+  margin-bottom: 0;
+  padding: 16px 20px;
+  border-bottom: 1px solid #e2e6ed;
+}
+.modalHeader h2 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.modalHeader p {
+  margin: 4px 0 0;
+  color: #4b5563;
+}
+.modalCloseBtn {
+  padding: 6px 8px;
+  flex-shrink: 0;
+}
+.suggestFilters {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 10px 20px;
+  background: #f8f9fb;
+  border-bottom: 1px solid #e2e6ed;
+}
+.filterChip {
+  padding: 5px 10px;
+  border-radius: 99px;
+  border: 1px solid #d5dbe4;
+  background: #ffffff;
+  color: #374151;
+  font-size: 12px;
+  font-weight: 600;
+}
+.filterChip[aria-pressed="true"] {
+  background: #14171d;
+  color: #ffffff;
+  border-color: #14171d;
+}
+.suggestModalBody {
+  flex: 1;
+  overflow: auto;
+  padding: 16px 20px;
+  background: #f4f6f9;
+}
+.suggestLoading {
+  height: 100%;
+  min-height: 260px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 8px;
+  color: #374151;
+}
+.suggestLoading p {
+  max-width: 460px;
+  margin: 0;
+  color: #64748b;
+}
+.suggestGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.suggestCard {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 13px 14px;
+  border: 1px solid #d5dbe4;
+  border-radius: 9px;
+  background: #ffffff;
+  cursor: pointer;
+}
+.suggestCard:hover {
+  border-color: #94a3b8;
+}
+.suggestCard.is-selected {
+  border-color: #c81e3a;
+  background: #fdf2f4;
+}
+.suggestCardTop {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.suggestCardTop input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  flex-shrink: 0;
+  accent-color: #c81e3a;
+}
+.suggestCardTop strong {
+  font-size: 13px;
+  line-height: 1.35;
+  color: #14171d;
+}
+.suggestPrompt {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #374151;
+  flex: 1;
+}
+.suggestCardFoot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid #eef1f5;
+}
+.suggestModalFoot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 20px;
+  background: #ffffff;
+  border-top: 1px solid #e2e6ed;
+}
+.liveGoalBar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  background: #ffffff;
+  border-bottom: 1px solid #e2e6ed;
+}
+.liveGoalLabel {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #4b5563;
+  white-space: nowrap;
+}
+.liveGoalBar input {
+  flex: 1;
+  padding: 5px 9px;
+  font-size: 12px;
+  border: 1px solid #d5dbe4;
+  border-radius: 6px;
+  background: #f8f9fb;
+}
 @media (max-width: 960px) {
   .aiPhasesGrid,
-  .secretsGrid {
+  .secretsGrid,
+  .suggestGrid {
     grid-template-columns: 1fr;
   }
 }

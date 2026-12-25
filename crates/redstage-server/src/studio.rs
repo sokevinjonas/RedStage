@@ -653,6 +653,7 @@ async fn bridge(
     let (auto_cmd_tx, mut auto_cmd_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let (ui_tx, mut ui_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let dom_slot: Arc<Mutex<Option<tokio::sync::oneshot::Sender<Value>>>> = Default::default();
+    let recent_net_errors: Arc<Mutex<Vec<String>>> = Default::default();
     let mut autopilot_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut done = false;
 
@@ -679,10 +680,18 @@ async fn bridge(
                 {
                     let flag = net.get("flag").and_then(Value::as_str).unwrap_or("OK");
                     if status >= 400 || flag != "OK" {
-                        let _ = events.send(format!(
-                            "[STAGE-NET] {method} {} → {status} ({flag})",
+                        let summary = format!(
+                            "{method} {} → {status} ({flag})",
                             redstage_core::redact_inline(path)
-                        ));
+                        );
+                        let _ = events.send(format!("[STAGE-NET] {summary}"));
+                        if status >= 400 {
+                            let mut errs = recent_net_errors.lock().await;
+                            errs.push(summary);
+                            if errs.len() > 10 {
+                                errs.remove(0);
+                            }
+                        }
                     }
                 }
                 if let Some(con) = event.get("console")
@@ -691,10 +700,15 @@ async fn bridge(
                         con.get("text").and_then(Value::as_str),
                     )
                 {
-                    let _ = events.send(format!(
-                        "[STAGE-CONSOLE:{level}] {}",
-                        redstage_core::redact_inline(text)
-                    ));
+                    let clean = redstage_core::redact_inline(text);
+                    let _ = events.send(format!("[STAGE-CONSOLE:{level}] {clean}"));
+                    if level == "error" || level == "pageerror" {
+                        let mut errs = recent_net_errors.lock().await;
+                        errs.push(format!("console.{level}: {clean}"));
+                        if errs.len() > 10 {
+                            errs.remove(0);
+                        }
+                    }
                 }
                 done = event["done"] == true;
                 if done {
@@ -703,7 +717,9 @@ async fn bridge(
                 if socket.send(Message::Text(line.into())).await.is_err() || done { break }
             }
             Some(auto_cmd) = auto_cmd_rx.recv() => {
-                let _ = input.write_all(format!("{auto_cmd}\n").as_bytes()).await;
+                if input.write_all(format!("{auto_cmd}\n").as_bytes()).await.is_ok() {
+                    let _ = input.flush().await;
+                }
             }
             Some(ui_msg) = ui_rx.recv() => {
                 if socket.send(Message::Text(ui_msg.into())).await.is_err() {
@@ -755,6 +771,7 @@ async fn bridge(
                                         goal,
                                         max_steps,
                                         has_admin_slot,
+                                        recent_net_errors.clone(),
                                         auto_cmd_tx.clone(),
                                         ui_tx.clone(),
                                         dom_slot.clone(),
@@ -766,6 +783,7 @@ async fn bridge(
                         }
                         if let Some(valid) = validate_stage_command(cmd.as_str()) {
                             input.write_all(format!("{valid}\n").as_bytes()).await?;
+                            let _ = input.flush().await;
                         }
                     }
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
@@ -790,6 +808,7 @@ async fn run_autopilot_loop(
     goal: String,
     max_steps: usize,
     has_admin_slot: bool,
+    recent_net_errors: Arc<Mutex<Vec<String>>>,
     auto_cmd_tx: tokio::sync::mpsc::UnboundedSender<String>,
     ui_tx: tokio::sync::mpsc::UnboundedSender<String>,
     dom_slot: Arc<Mutex<Option<tokio::sync::oneshot::Sender<Value>>>>,
@@ -828,6 +847,8 @@ async fn run_autopilot_loop(
 
     let mut history: Vec<String> = Vec::new();
     let mut captured_otp: Option<String> = None;
+    let mut last_action_sig: Option<String> = None;
+    let mut repeat_count: usize = 0;
 
     for step in 1..=max_steps {
         let _ = ui_tx.send(
@@ -842,20 +863,59 @@ async fn run_autopilot_loop(
             .to_string(),
         );
 
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        *dom_slot.lock().await = Some(tx);
-        if auto_cmd_tx.send(r#"{"cmd":"inspect_dom"}"#.into()).is_err() {
-            return;
+        let mut dom_opt: Option<Value> = None;
+        for attempt in 0..2 {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            *dom_slot.lock().await = Some(tx);
+            if auto_cmd_tx.send(r#"{"cmd":"inspect_dom"}"#.into()).is_err() {
+                return;
+            }
+            match tokio::time::timeout(Duration::from_secs(12), rx).await {
+                Ok(Ok(d)) => {
+                    dom_opt = Some(d);
+                    break;
+                }
+                Ok(Err(_)) => {
+                    // Bridge closed gracefully (user stopped Playwright Live).
+                    return;
+                }
+                Err(_) if attempt == 0 => {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+                Err(_) => {
+                    let _ = ui_tx.send(
+                        json!({"autopilot":{"running":false,"error":"Page trop lente ou bloquée pendant la lecture du DOM (réessaie une fois chargée)."}})
+                            .to_string(),
+                    );
+                    return;
+                }
+            }
         }
-        let Ok(Ok(dom)) = tokio::time::timeout(Duration::from_secs(10), rx).await else {
-            let _ = ui_tx.send(
-                json!({"autopilot":{"running":false,"error":"Impossible d'inspecter le DOM de la page."}})
-                    .to_string(),
-            );
-            return;
-        };
+        let Some(dom) = dom_opt else { return };
 
         let actor_idx = dom.get("actor").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let actor_count = dom.get("actorCount").and_then(Value::as_u64).unwrap_or(1) as usize;
+        let page_url = dom
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let page_text_lower = dom
+            .get("pageTextSummary")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_lowercase();
+        let actor_urls: Vec<String> = dom
+            .get("actorUrls")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .enumerate()
+                    .map(|(i, v)| format!("Acteur {i}: {}", v.as_str().unwrap_or("")))
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let is_admin = actor_idx == 0 && has_admin_slot;
         let actor_role = if is_admin { "admin" } else { "user" };
         let identity = if is_admin {
@@ -875,8 +935,25 @@ async fn run_autopilot_loop(
                     )
                 })
                 .nth(actor_idx.saturating_sub(usize::from(has_admin_slot)))
-                .or_else(|| all_identities.first())
         };
+        let has_actor_identity = identity.is_some();
+
+        // Guard: NEVER invent fake credentials on an Admin login screen when no admin profile exists!
+        let looks_like_login = page_text_lower.contains("connexion")
+            || page_text_lower.contains("se connecter")
+            || page_text_lower.contains("sign in")
+            || page_text_lower.contains("e-mail professionnel")
+            || page_text_lower.contains("code otp");
+        if is_admin && !has_actor_identity && looks_like_login && actor_count <= 1 {
+            let msg = "Aucun compte Admin configuré : ajoute ton profil admin (+ secret TOTP si 3FA) dans Secrets & Clés avant de piloter le Back-Office.";
+            let _ = app
+                .events
+                .send(format!("[AUTOPILOT] Arrêt préventif · {msg}"));
+            let _ = ui_tx.send(
+                json!({"autopilot":{"running":false,"needsIdentity":true,"error":msg}}).to_string(),
+            );
+            return;
+        }
 
         let mut placeholders = Vec::new();
         if let Some(id) = identity {
@@ -889,13 +966,12 @@ async fn run_autopilot_loop(
                     placeholders.push(format!("{{{{cred.{k}}}}}"));
                 }
             }
-        } else {
-            placeholders.push("{{identifier}}".into());
-            placeholders.push("{{label}}".into());
         }
         if captured_otp.is_some() {
             placeholders.push("{{otp}}".into());
         }
+
+        let net_errs = recent_net_errors.lock().await.clone();
 
         let _ = ui_tx.send(
             json!({
@@ -913,7 +989,10 @@ async fn run_autopilot_loop(
             &app.project,
             &goal,
             actor_role,
+            has_actor_identity,
+            &actor_urls,
             &dom,
+            &net_errs,
             &history,
             &placeholders,
             has_otp_capture,
@@ -937,6 +1016,32 @@ async fn run_autopilot_loop(
         } else {
             decision.reason.clone()
         };
+
+        // Loop detection: stop cleanly if AI repeats the exact same action on the same page twice.
+        let sig = format!(
+            "{}|{}|{}|{:?}|{:?}",
+            actor_idx, page_url, decision.action, decision.element_id, decision.value
+        );
+        if decision.action != "done" && decision.action != "wait" {
+            if last_action_sig.as_deref() == Some(sig.as_str()) {
+                repeat_count += 1;
+                if repeat_count >= 2 {
+                    let msg = format!(
+                        "Autopilot arrêté (boucle détectée sur « {reason} » sans changement de page)."
+                    );
+                    let _ = app.events.send(format!("[AUTOPILOT] {msg}"));
+                    let _ = ui_tx.send(
+                        json!({"autopilot":{"running":false,"step":step,"maxSteps":max_steps,"status":msg}})
+                            .to_string(),
+                    );
+                    return;
+                }
+            } else {
+                last_action_sig = Some(sig);
+                repeat_count = 0;
+            }
+        }
+
         let _ = app.events.send(format!(
             "[AUTOPILOT] Étape {step}/{max_steps} ({}) · {reason}",
             decision.action
@@ -980,25 +1085,11 @@ async fn run_autopilot_loop(
                     let raw_val = decision.value.unwrap_or_default();
                     let mut val = raw_val.clone();
                     let mut masked = false;
-                    let fallback_ident = format!("bot-{:03}@redstage.local", actor_idx + 1);
-                    let fallback_label = format!("bot_{:03}", actor_idx + 1);
-                    let ident_str = identity
-                        .map(|i| i.identifier.as_str())
-                        .unwrap_or(&fallback_ident);
-                    let label_str = identity
-                        .map(|i| i.label.as_str())
-                        .unwrap_or(&fallback_label);
-                    val = val.replace("{{identifier}}", ident_str);
-                    val = val.replace("{{email}}", ident_str);
-                    val = val.replace("{{label}}", label_str);
-                    val = val.replace("{{username}}", label_str);
-                    if let Some(otp) = captured_otp.as_deref()
-                        && val.contains("{{otp}}")
-                    {
-                        val = val.replace("{{otp}}", otp);
-                        masked = true;
-                    }
                     if let Some(id) = identity {
+                        val = val.replace("{{identifier}}", &id.identifier);
+                        val = val.replace("{{email}}", &id.identifier);
+                        val = val.replace("{{label}}", &id.label);
+                        val = val.replace("{{username}}", &id.label);
                         if val.contains("{{totp}}")
                             && let Some(sec) = id
                                 .credentials
@@ -1017,6 +1108,44 @@ async fn run_autopilot_loop(
                                 masked = true;
                             }
                         }
+                    }
+                    // If AI asks for {{otp}} and we haven't captured it yet, check recent Docker logs right now!
+                    if val.contains("{{otp}}")
+                        && captured_otp.is_none()
+                        && let Some(otp_cfg) = recipe.as_ref().and_then(|r| r.otp_source.as_ref())
+                        && !otp_cfg.docker_container.trim().is_empty()
+                    {
+                        let ident_match = identity.map(|i| i.identifier.as_str()).unwrap_or("");
+                        if let Ok(code) = redstage_docker::wait_for_dev_otp(
+                            &otp_cfg.docker_container,
+                            ident_match,
+                            &otp_cfg.regex,
+                            before_unix - 15,
+                            8,
+                        )
+                        .await
+                        {
+                            captured_otp = Some(code);
+                        }
+                    }
+                    if let Some(otp) = captured_otp.as_deref()
+                        && val.contains("{{otp}}")
+                    {
+                        val = val.replace("{{otp}}", otp);
+                        masked = true;
+                    }
+                    // NEVER type raw unresolved placeholders like {{otp}}, {{totp}} or {{identifier}} into the browser!
+                    if val.contains("{{") && val.contains("}}") {
+                        let msg = format!(
+                            "Donnée d'authentification manquante ({}) — vérifie le profil `{actor_role}` dans Secrets & Clés.",
+                            redstage_core::redact_inline(&val)
+                        );
+                        let _ = app.events.send(format!("[AUTOPILOT] Bloqué · {msg}"));
+                        let _ = ui_tx.send(
+                            json!({"autopilot":{"running":false,"needsIdentity":true,"error":msg}})
+                                .to_string(),
+                        );
+                        return;
                     }
                     let cmd = json!({
                         "cmd": "fill_el",

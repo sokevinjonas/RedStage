@@ -56,6 +56,20 @@ function redactText(input: string): string {
 
 const send = (data: object) => process.stdout.write(JSON.stringify(data) + "\n");
 
+async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Timeout (${ms}ms) sur ${label}`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 type RecordedStep = {
   index: number;
   actor: number;
@@ -579,94 +593,109 @@ async function runLiveMode(browser: Awaited<ReturnType<typeof chromium.launch>>,
           send({ log: `[BOT-${selected}] Explore erreur: ${redactText(String(err)).slice(0, 100)}` });
         }
       } else if (item.cmd === "inspect_dom") {
-        try {
-          const snapshot = await page.evaluate(() => {
-            document
-              .querySelectorAll("[data-rs-id]")
-              .forEach((n) => n.removeAttribute("data-rs-id"));
-            const nodes = Array.from(
-              document.querySelectorAll<HTMLElement>(
-                "a[href], button, input, textarea, select, [role='button'], [role='tab'], [role='menuitem'], [role='link'], [contenteditable='true']",
-              ),
-            );
-            const elements: Array<Record<string, unknown>> = [];
-            let nextId = 1;
-            for (const el of nodes) {
-              if (elements.length >= 45) break;
-              const style = window.getComputedStyle(el);
-              if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
-                continue;
-              }
-              const rect = el.getBoundingClientRect();
-              if (rect.width < 8 || rect.height < 8) continue;
-              const id = nextId++;
-              el.setAttribute("data-rs-id", String(id));
-              const tag = el.tagName.toLowerCase();
-              const inp = el as HTMLInputElement;
-              const inputType = tag === "input" ? (inp.type || "text").toLowerCase() : "";
-              const isSecret = inputType === "password";
-              const labelText =
-                (el.getAttribute("aria-label") ||
-                  el.innerText ||
-                  inp.placeholder ||
-                  el.getAttribute("title") ||
-                  "")
+        let captured = false;
+        for (let attempt = 0; attempt < 2 && !captured; attempt++) {
+          try {
+            await page.waitForLoadState("domcontentloaded", { timeout: 2500 }).catch(() => {});
+            const snapshot = await withTimeout(
+              page.evaluate(() => {
+                document
+                  .querySelectorAll("[data-rs-id]")
+                  .forEach((n) => n.removeAttribute("data-rs-id"));
+                const nodes = Array.from(
+                  document.querySelectorAll<HTMLElement>(
+                    "a[href], button, input, textarea, select, [role='button'], [role='tab'], [role='menuitem'], [role='link'], [contenteditable='true']",
+                  ),
+                );
+                const elements: Array<Record<string, unknown>> = [];
+                let nextId = 1;
+                for (const el of nodes) {
+                  if (elements.length >= 45) break;
+                  const style = window.getComputedStyle(el);
+                  if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
+                    continue;
+                  }
+                  const rect = el.getBoundingClientRect();
+                  if (rect.width < 8 || rect.height < 8) continue;
+                  const id = nextId++;
+                  el.setAttribute("data-rs-id", String(id));
+                  const tag = el.tagName.toLowerCase();
+                  const inp = el as HTMLInputElement;
+                  const inputType = tag === "input" ? (inp.type || "text").toLowerCase() : "";
+                  const isSecret = inputType === "password";
+                  const labelText =
+                    (el.getAttribute("aria-label") ||
+                      el.innerText ||
+                      inp.placeholder ||
+                      el.getAttribute("title") ||
+                      "")
+                      .replace(/\s+/g, " ")
+                      .trim()
+                      .slice(0, 80);
+                  const options =
+                    tag === "select"
+                      ? Array.from((el as HTMLSelectElement).options)
+                          .slice(0, 12)
+                          .map((o) => o.value || o.text)
+                      : undefined;
+                  elements.push({
+                    id,
+                    tag,
+                    type: inputType || undefined,
+                    text: labelText,
+                    placeholder: (inp.placeholder || "").slice(0, 60) || undefined,
+                    name: (el.getAttribute("name") || el.id || "").slice(0, 50) || undefined,
+                    value:
+                      tag === "input" || tag === "textarea" || tag === "select"
+                        ? isSecret
+                          ? inp.value
+                            ? "***"
+                            : ""
+                          : String(inp.value || "").slice(0, 60)
+                        : undefined,
+                    disabled: Boolean((el as HTMLButtonElement).disabled),
+                    options,
+                  });
+                }
+                const pageText = (document.body?.innerText || "")
                   .replace(/\s+/g, " ")
                   .trim()
-                  .slice(0, 80);
-              const options =
-                tag === "select"
-                  ? Array.from((el as HTMLSelectElement).options)
-                      .slice(0, 12)
-                      .map((o) => o.value || o.text)
-                  : undefined;
-              elements.push({
-                id,
-                tag,
-                type: inputType || undefined,
-                text: labelText,
-                placeholder: (inp.placeholder || "").slice(0, 60) || undefined,
-                name: (el.getAttribute("name") || el.id || "").slice(0, 50) || undefined,
-                value:
-                  tag === "input" || tag === "textarea" || tag === "select"
-                    ? isSecret
-                      ? inp.value
-                        ? "***"
-                        : ""
-                      : String(inp.value || "").slice(0, 60)
-                    : undefined,
-                disabled: Boolean((el as HTMLButtonElement).disabled),
-                options,
-              });
+                  .slice(0, 900);
+                return { pageText, elements };
+              }),
+              4500,
+              "inspect_dom",
+            );
+            const title = await withTimeout(page.title(), 1500, "page.title").catch(() => "");
+            send({
+              domSnapshot: {
+                actor: selected,
+                actorCount: count,
+                actorUrls: pages.map((p) => p.url()),
+                url: page.url(),
+                title: redactText(title),
+                pageTextSummary: redactText(snapshot.pageText),
+                elements: snapshot.elements,
+              },
+            });
+            captured = true;
+          } catch (err) {
+            if (attempt === 0) {
+              await delay(350);
+              continue;
             }
-            const pageText = (document.body?.innerText || "")
-              .replace(/\s+/g, " ")
-              .trim()
-              .slice(0, 650);
-            return { pageText, elements };
-          });
-          const title = await page.title().catch(() => "");
-          send({
-            domSnapshot: {
-              actor: selected,
-              actorCount: count,
-              url: page.url(),
-              title: redactText(title),
-              pageTextSummary: redactText(snapshot.pageText),
-              elements: snapshot.elements,
-            },
-          });
-        } catch (err) {
-          send({
-            domSnapshot: {
-              actor: selected,
-              actorCount: count,
-              url: page.url(),
-              title: "",
-              pageTextSummary: "Erreur inspection DOM: " + redactText(String(err)).slice(0, 100),
-              elements: [],
-            },
-          });
+            send({
+              domSnapshot: {
+                actor: selected,
+                actorCount: count,
+                actorUrls: pages.map((p) => p.url()),
+                url: page.url(),
+                title: "",
+                pageTextSummary: "Navigation en cours : " + redactText(String(err)).slice(0, 100),
+                elements: [],
+              },
+            });
+          }
         }
       } else if (item.cmd === "click_el") {
         try {
@@ -754,16 +783,20 @@ async function runLiveMode(browser: Awaited<ReturnType<typeof chromium.launch>>,
       lastFrame = 0; // force immediate frame refresh after action
     }
 
-    if (showing !== selected || Date.now() - lastFrame >= 110) {
+    if (queue.length === 0 && (showing !== selected || Date.now() - lastFrame >= 140)) {
       showing = selected;
       try {
-        const { data } = await sessions[showing].send("Page.captureScreenshot", {
-          format: "jpeg",
-          quality: 82,
-        });
+        const { data } = await withTimeout(
+          sessions[showing].send("Page.captureScreenshot", {
+            format: "jpeg",
+            quality: 82,
+          }),
+          2500,
+          "captureScreenshot",
+        );
         const vp = pages[showing].viewportSize() ?? { width: 1280, height: 800 };
         const curUrl = pages[showing].url();
-        const title = await pages[showing].title().catch(() => "");
+        const title = await withTimeout(pages[showing].title(), 1000, "title").catch(() => "");
         if (
           !send({
             frame: data,
@@ -777,10 +810,14 @@ async function runLiveMode(browser: Awaited<ReturnType<typeof chromium.launch>>,
             virtualDays: virtualDaysOffset,
           })
         ) {
-          await new Promise((resolve) => process.stdout.once("drain", resolve));
+          await withTimeout(
+            new Promise<void>((resolve) => process.stdout.once("drain", resolve)),
+            1500,
+            "stdout.drain",
+          ).catch(() => {});
         }
       } catch {
-        // page mid-navigation, retry next tick
+        // page mid-navigation or screenshot timeout — never starve inspect_dom!
       }
       lastFrame = Date.now();
     }

@@ -80,6 +80,7 @@ type CompiledMission = {
   provider: string;
   projectName: string;
   summary: string;
+  liveGoal?: string;
   actors: number;
   heroes: number;
   days: number;
@@ -98,6 +99,7 @@ type AiDiagnosis = {
 
 type PersistedStageState = {
   aiPrompt?: string;
+  liveGoal?: string;
   aiMission?: CompiledMission;
   aiSuggestions?: AiSuggestion[];
   targetUrl?: string;
@@ -145,9 +147,17 @@ export function Stage({
   const [copiedCmd, setCopiedCmd] = useState("");
 
   const [aiPrompt, setAiPrompt] = useState(initial.aiPrompt ?? "");
+  const [liveGoal, setLiveGoal] = useState(
+    initial.liveGoal ?? initial.aiMission?.liveGoal ?? "",
+  );
   const [aiSuggestions, setAiSuggestions] = useState<AiSuggestion[]>(
     initial.aiSuggestions ?? [],
   );
+  const [showSuggestModal, setShowSuggestModal] = useState(false);
+  const [selectedSuggestIds, setSelectedSuggestIds] = useState<string[]>([]);
+  const [suggestFilter, setSuggestFilter] = useState<string>("all");
+  const [suggestError, setSuggestError] = useState("");
+  const promptAreaRef = useRef<HTMLTextAreaElement | null>(null);
   const [aiMission, setAiMission] = useState<CompiledMission | undefined>(
     initial.aiMission,
   );
@@ -197,6 +207,7 @@ export function Stage({
     maxSteps?: number;
     status?: string;
     done?: boolean;
+    needsIdentity?: boolean;
     error?: string;
   }>({ running: false });
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -211,8 +222,10 @@ export function Stage({
     lastStackRef.current = stack;
     const saved = readPersisted(stack);
     setAiPrompt(saved.aiPrompt ?? "");
+    setLiveGoal(saved.liveGoal ?? saved.aiMission?.liveGoal ?? "");
     setAiMission(saved.aiMission);
     setAiSuggestions(saved.aiSuggestions ?? []);
+    setSelectedSuggestIds([]);
     setTargetUrl(saved.targetUrl ?? "http://127.0.0.1:8090/");
     setAdminUrl(saved.adminUrl ?? "http://127.0.0.1:5173/");
     setLiveHeroes(saved.liveHeroes ?? 2);
@@ -223,6 +236,7 @@ export function Stage({
     try {
       const payload: PersistedStageState = {
         aiPrompt,
+        liveGoal,
         aiMission,
         aiSuggestions,
         targetUrl,
@@ -237,6 +251,7 @@ export function Stage({
   }, [
     stack,
     aiPrompt,
+    liveGoal,
     aiMission,
     aiSuggestions,
     targetUrl,
@@ -300,7 +315,10 @@ export function Stage({
       if (!document.fullscreenElement) setIsFullscreen(false);
     }
     function onKey(e: KeyboardEvent) {
-      if (e.key === "Escape") setIsFullscreen(false);
+      if (e.key === "Escape") {
+        setIsFullscreen(false);
+        setShowSuggestModal(false);
+      }
     }
     document.addEventListener("fullscreenchange", onFsChange);
     window.addEventListener("keydown", onKey);
@@ -325,11 +343,18 @@ export function Stage({
     }
   }
 
-  function startAutopilot() {
-    const goalText =
+  function resolveLiveGoalText(): string {
+    return (
+      liveGoal.trim() ||
+      aiMission?.liveGoal?.trim() ||
       aiPrompt.trim() ||
       aiMission?.summary ||
-      "Explorer l'application locale, vérifier la navigation principale et les formulaires visibles.";
+      "Explorer l'application locale, vérifier la navigation principale et les écrans visibles sans erreur."
+    );
+  }
+
+  function startAutopilot() {
+    const goalText = resolveLiveGoalText();
     setAutopilot({
       running: true,
       step: 1,
@@ -420,12 +445,11 @@ export function Stage({
     }
   }
 
-  async function loadAiSuggestions() {
+  async function fetchAiSuggestions() {
     if (!(await ensureAgyReady())) return;
+    setSuggestError("");
+    setShowSuggestModal(true);
     setAiBusy("suggest");
-    setMessage(
-      `Antigravity analyse ${stack} (schémas & docs) pour proposer 4 scénarios ciblés…`,
-    );
     try {
       const res = await fetch("/api/ai/suggest", {
         method: "POST",
@@ -434,25 +458,69 @@ export function Stage({
       });
       const data = await res.json();
       if (res.status === 401 && data.code === "AI_AUTH_REQUIRED") {
+        setShowSuggestModal(false);
         setShowAuthModal(true);
         return;
       }
       if (!res.ok) {
-        setMessage(
+        setSuggestError(
           data.error || "Impossible de générer les suggestions Antigravity.",
         );
         return;
       }
-      const list = data.suggestions ?? [];
+      const list: AiSuggestion[] = data.suggestions ?? [];
       setAiSuggestions(list);
-      setMessage(
-        `${list.length} scénarios suggérés — clique sur une pastille pour pré-remplir le prompt.`,
-      );
+      setSelectedSuggestIds([]);
+      setSuggestFilter("all");
+      if (list.length === 0) {
+        setSuggestError("Aucune suggestion retournée pour ce projet.");
+      }
     } catch {
-      setMessage("Impossible de joindre l'API IA RedStage.");
+      setSuggestError("Impossible de joindre l'API IA RedStage.");
     } finally {
       setAiBusy("");
     }
+  }
+
+  async function openSuggestionsModal() {
+    setSuggestError("");
+    if (aiSuggestions.length >= 10) {
+      setShowSuggestModal(true);
+      return;
+    }
+    await fetchAiSuggestions();
+  }
+
+  function toggleSuggestion(id: string) {
+    setSelectedSuggestIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    );
+  }
+
+  function buildCombinedPrompt(items: AiSuggestion[]): string {
+    if (items.length === 0) return "";
+    if (items.length === 1) return items[0].prompt;
+    return items
+      .map((s, idx) => `${idx + 1}. ${s.title} : ${s.prompt}`)
+      .join("\n");
+  }
+
+  function applySuggestionsToPrompt(items: AiSuggestion[], append: boolean) {
+    const combined = buildCombinedPrompt(items);
+    if (!combined) return;
+    setAiPrompt((prev) => {
+      const base = prev.trim();
+      if (append && base) return `${base}\n\n${combined}`;
+      return combined;
+    });
+    setShowSuggestModal(false);
+    setSelectedSuggestIds([]);
+    setMessage(
+      items.length === 1
+        ? `Suggestion « ${items[0].title} » insérée dans le prompt — tu peux l’éditer librement avant de générer le plan.`
+        : `${items.length} suggestions combinées dans le prompt — ajuste si besoin puis clique « Générer le plan d’actions ».`,
+    );
+    window.setTimeout(() => promptAreaRef.current?.focus(), 60);
   }
 
   async function generateActionPlan(overridePrompt?: string) {
@@ -477,6 +545,7 @@ export function Stage({
         return;
       }
       setAiMission(data);
+      if (data.liveGoal) setLiveGoal(data.liveGoal);
       setLiveHeroes(Math.max(1, Math.min(5, data.heroes || 2)));
       if (data.days > 0) setTimewarpDays(data.days);
     } catch {
@@ -542,6 +611,7 @@ export function Stage({
 
   function clearMission() {
     setAiPrompt("");
+    setLiveGoal("");
     setAiMission(undefined);
     setAiDiagnosis(undefined);
     setMessage("");
@@ -595,10 +665,7 @@ export function Stage({
         setMessage("");
         if (autoStartAutopilot && !autoTriggeredRef.current) {
           autoTriggeredRef.current = true;
-          const goalText =
-            aiPrompt.trim() ||
-            aiMission?.summary ||
-            "Explorer l'application locale et vérifier les écrans principaux sans erreur.";
+          const goalText = resolveLiveGoalText();
           setAutopilot({
             running: true,
             step: 1,
@@ -716,9 +783,234 @@ export function Stage({
   }
 
   const readyNow = isAgyReady();
+  const categoryLabels: Record<string, string> = {
+    all: "Toutes",
+    lifecycle: "Cycle métier",
+    race: "Charge & Race",
+    realtime: "Temps réel",
+    ui: "UI Live",
+    security: "Sécurité",
+  };
+  const filteredSuggestions =
+    suggestFilter === "all"
+      ? aiSuggestions
+      : aiSuggestions.filter(
+          (s) => s.category.toLowerCase() === suggestFilter,
+        );
+  const selectedSuggestions = aiSuggestions.filter((s) =>
+    selectedSuggestIds.includes(s.id),
+  );
 
   return (
     <>
+      {/* LARGE MULTI-SELECT AI SUGGESTIONS MODAL (10+ scenarios, 100% flat) */}
+      {showSuggestModal && (
+        <div
+          className="modalBackdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Suggestions de scénarios IA"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowSuggestModal(false);
+          }}
+        >
+          <article className="modalCard modalLarge">
+            <div className="modalHeader">
+              <div>
+                <h2>
+                  <Sparkles /> Suggestions IA · {stack}
+                  {aiSuggestions.length > 0 && (
+                    <span className="metaTag" style={{ marginLeft: 8 }}>
+                      {aiSuggestions.length} scénarios
+                    </span>
+                  )}
+                </h2>
+                <p>
+                  Sélectionne une proposition ou coche plusieurs scénarios pour
+                  les combiner directement dans le champ{" "}
+                  <strong>Mission & Scénario IA</strong>.
+                </p>
+              </div>
+              <div className="headActions">
+                <button
+                  type="button"
+                  className="miniBtn"
+                  disabled={aiBusy === "suggest"}
+                  onClick={fetchAiSuggestions}
+                >
+                  <RefreshCw />
+                  {aiBusy === "suggest" ? "Génération…" : "Régénérer"}
+                </button>
+                <button
+                  type="button"
+                  className="miniBtn modalCloseBtn"
+                  aria-label="Fermer"
+                  onClick={() => setShowSuggestModal(false)}
+                >
+                  <X />
+                </button>
+              </div>
+            </div>
+
+            {aiSuggestions.length > 0 && (
+              <div className="suggestFilters">
+                {["all", "lifecycle", "race", "realtime", "ui", "security"].map(
+                  (cat) => {
+                    const count =
+                      cat === "all"
+                        ? aiSuggestions.length
+                        : aiSuggestions.filter(
+                            (s) => s.category.toLowerCase() === cat,
+                          ).length;
+                    if (cat !== "all" && count === 0) return null;
+                    return (
+                      <button
+                        key={cat}
+                        type="button"
+                        className="filterChip"
+                        aria-pressed={suggestFilter === cat}
+                        onClick={() => setSuggestFilter(cat)}
+                      >
+                        {categoryLabels[cat] ?? cat} ({count})
+                      </button>
+                    );
+                  },
+                )}
+              </div>
+            )}
+
+            <div className="suggestModalBody">
+              {aiBusy === "suggest" ? (
+                <div className="suggestLoading">
+                  <Sparkles className="emptyIcon" />
+                  <strong>
+                    Antigravity analyse {stack} (schémas, Docker & docs)…
+                  </strong>
+                  <p>
+                    Génération de 10 à 12 scénarios ciblés prêts à sélectionner
+                    ou combiner. Tu peux fermer la fenêtre et naviguer, le
+                    chargement continue en arrière-plan.
+                  </p>
+                </div>
+              ) : suggestError ? (
+                <div className="stageNotice failed" role="alert">
+                  {suggestError}
+                </div>
+              ) : (
+                <div className="suggestGrid">
+                  {filteredSuggestions.map((s) => {
+                    const checked = selectedSuggestIds.includes(s.id);
+                    return (
+                      <div
+                        key={s.id}
+                        className={
+                          checked ? "suggestCard is-selected" : "suggestCard"
+                        }
+                        onClick={() => toggleSuggestion(s.id)}
+                        role="checkbox"
+                        aria-checked={checked}
+                        tabIndex={0}
+                        onKeyDown={(e) => {
+                          if (e.key === " " || e.key === "Enter") {
+                            e.preventDefault();
+                            toggleSuggestion(s.id);
+                          }
+                        }}
+                      >
+                        <div className="suggestCardTop">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleSuggestion(s.id)}
+                            onClick={(e) => e.stopPropagation()}
+                            aria-label={`Sélectionner ${s.title}`}
+                          />
+                          <strong>{s.title}</strong>
+                          <span className="pillCat" style={{ marginInlineStart: "auto" }}>
+                            {categoryLabels[s.category.toLowerCase()] ??
+                              s.category}
+                          </span>
+                        </div>
+                        <p className="suggestPrompt">{s.prompt}</p>
+                        <div className="suggestCardFoot">
+                          <div className="blueprintMeta">
+                            <span className="metaTag">{s.actors} bots</span>
+                            <span className="metaTag">{s.heroes} nav</span>
+                            {s.days > 0 && (
+                              <span className="metaTag">+{s.days}j</span>
+                            )}
+                            {s.modules.slice(0, 3).map((m) => (
+                              <span key={m} className="metaTag">
+                                {m}
+                              </span>
+                            ))}
+                          </div>
+                          <button
+                            type="button"
+                            className="miniBtn"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              applySuggestionsToPrompt([s], false);
+                            }}
+                          >
+                            Utiliser
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="suggestModalFoot">
+              <div className="headActions">
+                <strong>
+                  {selectedSuggestions.length === 0
+                    ? "Clique sur une ou plusieurs cartes pour les combiner"
+                    : `${selectedSuggestions.length} sélectionnée(s) · prêt à combiner`}
+                </strong>
+                {selectedSuggestions.length > 0 && (
+                  <button
+                    type="button"
+                    className="miniBtn"
+                    onClick={() => setSelectedSuggestIds([])}
+                  >
+                    Tout décocher
+                  </button>
+                )}
+              </div>
+              <div className="headActions">
+                {aiPrompt.trim().length > 0 && (
+                  <button
+                    type="button"
+                    disabled={selectedSuggestions.length === 0}
+                    onClick={() =>
+                      applySuggestionsToPrompt(selectedSuggestions, true)
+                    }
+                  >
+                    Ajouter au texte actuel
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={selectedSuggestions.length === 0}
+                  onClick={() =>
+                    applySuggestionsToPrompt(selectedSuggestions, false)
+                  }
+                >
+                  <Check />
+                  {selectedSuggestions.length <= 1
+                    ? "Insérer dans la mission"
+                    : `Combiner dans la mission (${selectedSuggestions.length})`}
+                </button>
+              </div>
+            </div>
+          </article>
+        </div>
+      )}
+
       {/* AI CONNECTION MODAL (Opaque, 100% flat) */}
       {showAuthModal && (
         <div
@@ -728,7 +1020,7 @@ export function Stage({
           aria-label="Connexion Antigravity requise"
         >
           <article className="modalCard">
-            <div className="dockerHeader" style={{ marginBottom: 10 }}>
+            <div className="modalHeader">
               <div>
                 <h2>
                   <KeyRound /> Connexion Compte Google / Google One requise
@@ -740,7 +1032,7 @@ export function Stage({
               </div>
               <button
                 type="button"
-                className="miniBtn"
+                className="miniBtn modalCloseBtn"
                 aria-label="Fermer"
                 onClick={() => setShowAuthModal(false)}
               >
@@ -845,13 +1137,15 @@ export function Stage({
             <button
               type="button"
               className="miniBtn"
-              disabled={!!aiBusy}
-              onClick={loadAiSuggestions}
+              disabled={aiBusy === "compile" || aiBusy === "diagnose"}
+              onClick={openSuggestionsModal}
             >
               <Sparkles />
               {aiBusy === "suggest"
                 ? "Analyse du projet…"
-                : "Suggestions IA"}
+                : aiSuggestions.length >= 10
+                  ? `Suggestions IA (${aiSuggestions.length})`
+                  : "Suggestions IA"}
             </button>
             {(aiPrompt || aiMission) && (
               <button
@@ -868,11 +1162,12 @@ export function Stage({
         </div>
 
         <textarea
+          ref={promptAreaRef}
           className="aiPromptArea"
           aria-label="Décrire le scénario de simulation"
-          rows={3}
+          rows={4}
           placeholder={
-            "Décris en français ce que tu veux simuler sur ce projet…\nEx : Je veux 50 nouveaux joueurs avec un profil complet et un avatar au choix, puis un test de charge sur le classement."
+            "Décris en français ce que tu veux simuler sur ce projet, ou clique « Suggestions IA » pour choisir et combiner des scénarios…\nEx : Je veux 50 nouveaux joueurs avec un profil complet et un avatar au choix, puis un test de charge sur le classement."
           }
           value={aiPrompt}
           disabled={!!aiBusy}
@@ -896,29 +1191,6 @@ export function Stage({
               : "Générer le plan d’actions"}
           </button>
         </div>
-
-        {aiSuggestions.length > 0 && (
-          <div className="aiSuggestionsRow">
-            {aiSuggestions.map((s) => (
-              <button
-                key={s.id}
-                type="button"
-                className="suggestionPill"
-                disabled={!!aiBusy}
-                title={s.prompt}
-                onClick={() => {
-                  setAiPrompt(s.prompt);
-                  setMessage(
-                    `Scénario « ${s.title} » chargé — ajuste si besoin puis clique « Générer le plan d’actions ».`,
-                  );
-                }}
-              >
-                <span className="pillCat">{s.category}</span>
-                <span>{s.title}</span>
-              </button>
-            ))}
-          </div>
-        )}
 
         {message && (
           <div className="stageNotice" role="status">
@@ -1227,6 +1499,19 @@ export function Stage({
             </div>
           )}
 
+          {/* Dedicated editable Live Playwright goal bar */}
+          {!isFullscreen && (
+            <div className="liveGoalBar">
+              <span className="liveGoalLabel">Objectif Live</span>
+              <input
+                aria-label="Objectif du bot Playwright Live"
+                value={liveGoal}
+                onChange={(e) => setLiveGoal(e.target.value)}
+                placeholder="Ex : Parcourir la landing (:8090) ou ouvrir l’Admin (:5173) et vérifier les comptes créés (auto-rempli par le plan IA)…"
+              />
+            </div>
+          )}
+
           {(autopilot.status || autopilot.error) && (
             <div
               className={
@@ -1239,7 +1524,18 @@ export function Stage({
               role="status"
             >
               <Sparkles />
-              <span>{autopilot.error || autopilot.status}</span>
+              <span style={{ flex: 1 }}>
+                {autopilot.error || autopilot.status}
+              </span>
+              {autopilot.needsIdentity && (
+                <button
+                  type="button"
+                  className="miniBtn"
+                  onClick={onOpenSecrets}
+                >
+                  <KeyRound /> Configurer dans Secrets & Clés
+                </button>
+              )}
             </div>
           )}
 
