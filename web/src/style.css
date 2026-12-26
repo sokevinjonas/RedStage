@@ -1655,6 +1655,35 @@ header .headActions {
   border-radius: 6px;
   background: #f8f9fb;
 }
+.projectMapCard {
+  grid-column: 1 / -1;
+}
+.mapEditor {
+  width: 100%;
+  min-height: 190px;
+  margin-top: 10px;
+  padding: 12px 14px;
+  border: 1px solid #d5dbe4;
+  border-radius: 8px;
+  background: #f8f9fb;
+  color: #14171d;
+  font: 12.5px/1.5 monospace;
+  resize: vertical;
+}
+.mapEditor:focus {
+  outline: 2px solid #c81e3a;
+  outline-offset: 1px;
+}
+.metaTag.is-ok-tag {
+  background: #ecfdf5;
+  border-color: #a7f3d0;
+  color: #0f766e;
+}
+.metaTag.is-err-tag {
+  background: #fdf2f4;
+  border-color: #f5c2cb;
+  color: #c81e3a;
+}
 @media (max-width: 960px) {
   .aiPhasesGrid,
   .secretsGrid,

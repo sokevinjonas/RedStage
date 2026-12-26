@@ -160,30 +160,50 @@ pub async fn ai_suggest(
     Json(req): Json<AiSuggestRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let creds = load_ai_credentials().await;
-    let Some((name, root)) = resolve_root(&app, req.stack.as_deref(), None).await else {
+    let resolved = resolve_root(&app, req.stack.as_deref(), None).await;
+    let ws = req
+        .stack
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| resolved.as_ref().map(|(n, _)| n.clone()))
+        .unwrap_or_else(|| app.project.project.clone());
+    let map_md = redstage_store::get_project_map(ws.clone())
+        .await
+        .ok()
+        .flatten()
+        .map(|m| m.content);
+    let (name, brain) = if let Some((n, root)) = resolved {
+        let b = tokio::task::spawn_blocking(move || redstage_brain::scan(&root))
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": "Échec scan projet" })),
+                )
+            })?
+            .unwrap_or_default();
+        (n, b)
+    } else if map_md.is_some() {
+        (ws.clone(), redstage_brain::ProjectBrain::default())
+    } else {
         return Err((
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "Projet introuvable pour générer des suggestions." })),
+            Json(
+                json!({ "error": "Projet introuvable — connecte un dossier ou importe une Carte .md." }),
+            ),
         ));
     };
-    let brain = tokio::task::spawn_blocking(move || redstage_brain::scan(&root))
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "Échec scan projet" })),
-            )
-        })?
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "Échec lecture projet" })),
-            )
-        })?;
-    let suggestions =
-        redstage_ai::suggest_missions(&app.project, &name, &brain, &req.provider, &creds)
-            .await
-            .map_err(map_ai_error)?;
+    let suggestions = redstage_ai::suggest_missions(
+        &app.project,
+        &name,
+        &brain,
+        map_md.as_deref(),
+        &req.provider,
+        &creds,
+    )
+    .await
+    .map_err(map_ai_error)?;
     let _ = app.events.send(format!(
         "[AI-DIRECTOR] {} suggestions générées pour {} ({})",
         suggestions.len(),
@@ -208,33 +228,41 @@ pub async fn ai_compile(
     Json(req): Json<AiCompileRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let creds = load_ai_credentials().await;
-    let Some((name, root)) = resolve_root(&app, req.stack.as_deref(), None).await else {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "Projet introuvable pour générer le plan." })),
-        ));
-    };
-    let root_for_scan = root.clone();
-    let brain = tokio::task::spawn_blocking(move || redstage_brain::scan(&root_for_scan))
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "Échec scan projet" })),
-            )
-        })?
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "Échec lecture projet" })),
-            )
-        })?;
+    let resolved = resolve_root(&app, req.stack.as_deref(), None).await;
     let ws = req
         .stack
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&name)
-        .to_string();
+        .map(str::to_string)
+        .or_else(|| resolved.as_ref().map(|(n, _)| n.clone()))
+        .unwrap_or_else(|| app.project.project.clone());
+    let map_md = redstage_store::get_project_map(ws.clone())
+        .await
+        .ok()
+        .flatten()
+        .map(|m| m.content);
+    let (name, root_opt, brain) = if let Some((n, root)) = resolved {
+        let root_for_scan = root.clone();
+        let b = tokio::task::spawn_blocking(move || redstage_brain::scan(&root_for_scan))
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": "Échec scan projet" })),
+                )
+            })?
+            .unwrap_or_default();
+        (n, Some(root), b)
+    } else if map_md.is_some() {
+        (ws.clone(), None, redstage_brain::ProjectBrain::default())
+    } else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(
+                json!({ "error": "Projet introuvable — connecte un dossier ou importe une Carte .md." }),
+            ),
+        ));
+    };
     let containers: Vec<(String, Vec<u16>)> = redstage_docker::discover_stacks()
         .await
         .unwrap_or_default()
@@ -255,8 +283,9 @@ pub async fn ai_compile(
     let mission = redstage_ai::compile_mission(
         &app.project,
         &ws,
-        &root,
+        root_opt.as_deref(),
         &brain,
+        map_md.as_deref(),
         &containers,
         has_auth_recipe,
         &req.provider,
@@ -884,6 +913,11 @@ async fn run_autopilot_loop(
         .await
         .ok()
         .flatten();
+    let project_map_md = redstage_store::get_project_map(stack_name.clone())
+        .await
+        .ok()
+        .flatten()
+        .map(|m| m.content);
     let all_identities = redstage_store::list_identities(stack_name.clone())
         .await
         .unwrap_or_default();
@@ -1110,6 +1144,7 @@ async fn run_autopilot_loop(
             &allowed_origin,
             has_actor_identity,
             &actor_urls,
+            project_map_md.as_deref(),
             &dom,
             vision_file.as_deref(),
             &net_errs,

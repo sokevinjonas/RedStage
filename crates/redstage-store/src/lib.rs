@@ -17,7 +17,7 @@ fn migrate(db: &mut Connection) -> Result<()> {
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    ensure!(version <= 5, "Base SQLite plus récente que RedStage");
+    ensure!(version <= 6, "Base SQLite plus récente que RedStage");
     if version == 0 {
         tx.execute_batch(include_str!("../001.sql"))?;
     }
@@ -33,8 +33,97 @@ fn migrate(db: &mut Connection) -> Result<()> {
     if version < 5 {
         tx.execute_batch(include_str!("../005.sql"))?;
     }
+    if version < 6 {
+        tx.execute_batch(include_str!("../006.sql"))?;
+    }
     tx.commit()?;
     Ok(())
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredProjectMap {
+    pub workspace_id: String,
+    pub content: String,
+    pub source: String,
+    pub updated_at: i64,
+}
+
+pub async fn get_project_map(workspace_id: String) -> Result<Option<StoredProjectMap>> {
+    with_runs(move |db| {
+        db.query_row(
+            "SELECT workspace_id, content, source, updated_at FROM project_maps WHERE workspace_id = ?",
+            [workspace_id],
+            |row| {
+                Ok(StoredProjectMap {
+                    workspace_id: row.get(0)?,
+                    content: row.get(1)?,
+                    source: row.get(2)?,
+                    updated_at: row.get(3)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    })
+    .await
+}
+
+pub async fn upsert_project_map(
+    workspace_id: String,
+    content: String,
+    source: String,
+) -> Result<StoredProjectMap> {
+    ensure!(
+        !workspace_id.trim().is_empty(),
+        "Identifiant de projet requis"
+    );
+    ensure!(
+        content.len() <= 100_000,
+        "Carte .md trop volumineuse (max 100 Ko)"
+    );
+    let safe_content = redstage_core::redact_inline(&content);
+    let safe_source = if source.trim().is_empty() {
+        "manual".to_string()
+    } else {
+        source.trim().chars().take(32).collect()
+    };
+    with_runs(move |db| {
+        db.execute(
+            "INSERT INTO project_maps(workspace_id, content, source, updated_at)
+             VALUES(?, ?, ?, unixepoch())
+             ON CONFLICT(workspace_id) DO UPDATE SET
+               content = excluded.content,
+               source = excluded.source,
+               updated_at = unixepoch()",
+            rusqlite::params![workspace_id, safe_content, safe_source],
+        )?;
+        db.query_row(
+            "SELECT workspace_id, content, source, updated_at FROM project_maps WHERE workspace_id = ?",
+            [workspace_id],
+            |row| {
+                Ok(StoredProjectMap {
+                    workspace_id: row.get(0)?,
+                    content: row.get(1)?,
+                    source: row.get(2)?,
+                    updated_at: row.get(3)?,
+                })
+            },
+        )
+        .map_err(Into::into)
+    })
+    .await
+}
+
+pub async fn delete_project_map(workspace_id: String) -> Result<bool> {
+    with_runs(move |db| {
+        let count = db.execute(
+            "DELETE FROM project_maps WHERE workspace_id = ?",
+            [workspace_id],
+        )?;
+        Ok(count > 0)
+    })
+    .await
 }
 
 pub async fn save_brain(directory: PathBuf, root: PathBuf, summary: String) -> Result<()> {
@@ -245,7 +334,7 @@ mod tests {
         for (sql, want) in [
             ("PRAGMA journal_mode", "wal"),
             ("SELECT summary FROM brain", "***REDACTED***"),
-            ("PRAGMA user_version", "5"),
+            ("PRAGMA user_version", "6"),
         ] {
             let value = if sql.contains("user_version") {
                 db.query_row(sql, [], |r| r.get::<_, i64>(0))?.to_string()

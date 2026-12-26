@@ -82,6 +82,8 @@ type CompiledMission = {
   summary: string;
   liveGoal?: string;
   needsAdmin?: boolean;
+  targetUrl?: string | null;
+  adminUrl?: string | null;
   actors: number;
   heroes: number;
   days: number;
@@ -570,6 +572,8 @@ export function Stage({
       }
       setAiMission(data);
       if (data.liveGoal) setLiveGoal(data.liveGoal);
+      if (data.targetUrl) setTargetUrl(data.targetUrl);
+      if (data.adminUrl) setAdminUrl(data.adminUrl);
       setIncludeAdmin(Boolean(data.needsAdmin));
       setLiveHeroes(Math.max(1, Math.min(5, data.heroes || 1)));
       if (data.days > 0) setTimewarpDays(data.days);
@@ -825,6 +829,10 @@ export function Stage({
   const selectedSuggestions = aiSuggestions.filter((s) =>
     selectedSuggestIds.includes(s.id),
   );
+
+  const lastPipelineResult = [...logs]
+    .reverse()
+    .find((l) => l.includes("[PIPELINE] Terminé"));
 
   return (
     <>
@@ -1242,6 +1250,19 @@ export function Stage({
                     <span className="metaTag">Audit sécurité inclus</span>
                   )}
                   <span className="metaTag">{aiMission.provider}</span>
+                  {lastPipelineResult && (
+                    <span
+                      className={
+                        lastPipelineResult.includes("SUCCÈS")
+                          ? "metaTag is-ok-tag"
+                          : "metaTag is-err-tag"
+                      }
+                    >
+                      {lastPipelineResult.includes("SUCCÈS")
+                        ? "✓ Dernière simu : SUCCÈS"
+                        : "✕ Dernière simu : ÉCHEC"}
+                    </span>
+                  )}
                 </div>
               </div>
 

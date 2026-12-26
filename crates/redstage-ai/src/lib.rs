@@ -78,6 +78,10 @@ pub struct CompiledMission {
     pub live_goal: String,
     #[serde(default)]
     pub needs_admin: bool,
+    #[serde(default)]
+    pub target_url: Option<String>,
+    #[serde(default)]
+    pub admin_url: Option<String>,
     pub actors: u16,
     pub heroes: u8,
     pub days: u8,
@@ -379,11 +383,23 @@ pub async fn compile(
     serde_json::from_str::<Plan>(&raw)?.validate()
 }
 
-/// Real Antigravity-powered Smart Mission Suggestions grounded in the redacted ProjectBrain.
+fn format_project_map_excerpt(project_map_md: Option<&str>, max_chars: usize) -> String {
+    let Some(raw) = project_map_md.map(str::trim).filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    let clean = redact_inline(raw);
+    let truncated: String = clean.chars().take(max_chars).collect();
+    format!(
+        "\nIMPORTED PROJECT MAP (.md — authoritative source of apps, URLs, roles, routes & business rules!):\n{truncated}\n"
+    )
+}
+
+/// Real Antigravity-powered Smart Mission Suggestions grounded in the redacted ProjectBrain and optional imported Project Map.
 pub async fn suggest_missions(
     project: &Project,
     project_name: &str,
     brain: &ProjectBrain,
+    project_map_md: Option<&str>,
     provider: &str,
     creds: &AiCredentials,
 ) -> Result<Vec<MissionSuggestion>> {
@@ -397,8 +413,9 @@ pub async fn suggest_missions(
     );
     let digest = build_brain_digest(project_name, brain);
     let digest_json = serde_json::to_string(&digest)?;
+    let map_block = format_project_map_excerpt(project_map_md, 6000);
     let prompt = format!(
-        "You are RedStage AI Director. Based ONLY on this redacted project context JSON: {digest_json}\n\
+        "You are RedStage AI Director. Based ONLY on this redacted project context JSON: {digest_json}\n{map_block}\
          Propose EXACTLY 12 diverse, precise, domain-specific French QA / live multi-bot simulation / UI Playwright / security mission prompts tailored to this exact project.\n\
          Spread them across all 5 categories (`lifecycle`, `race`, `realtime`, `ui`, `security`) so the user can pick 1 or combine several into a single complete mission.\n\
          Return ONLY a valid JSON array of 12 objects without markdown fences, with exact keys:\n\
@@ -453,8 +470,9 @@ fn validate_pipeline_urls(val: &Value, scope: &Scope) -> bool {
 pub async fn compile_mission(
     project: &Project,
     project_name: &str,
-    root: &Path,
+    root: Option<&Path>,
     brain: &ProjectBrain,
+    project_map_md: Option<&str>,
     running_containers: &[(String, Vec<u16>)],
     has_auth_recipe: bool,
     provider: &str,
@@ -482,6 +500,10 @@ pub async fn compile_mission(
         live_goal: String,
         #[serde(default)]
         needs_admin: bool,
+        #[serde(default)]
+        target_url: Option<String>,
+        #[serde(default)]
+        admin_url: Option<String>,
         actors: u16,
         heroes: u8,
         days: u8,
@@ -549,14 +571,17 @@ pub async fn compile_mission(
             op.return_type
         )));
     }
-    let schema_hints = extract_auth_schema_hints(root, brain, &ref_types);
+    let schema_hints = root
+        .map(|r| extract_auth_schema_hints(r, brain, &ref_types))
+        .unwrap_or_default();
+    let map_block = format_project_map_excerpt(project_map_md, 10_000);
     let containers_summary: Vec<String> = running_containers
         .iter()
         .map(|(name, ports)| format!("{name} ports={ports:?}"))
         .collect();
 
     let ai_prompt = format!(
-        "You are RedStage AI Director. Project context JSON (redacted): {digest_json}\n\
+        "You are RedStage AI Director. Project context JSON (redacted): {digest_json}\n{map_block}\
          Running Docker containers: {containers_summary:?}\n\
          Has saved AuthRecipe for workspace `{project_name}`: {has_auth_recipe}\n\
          Matched GraphQL ops for this prompt: {matched_ops:?}\n\
@@ -565,7 +590,9 @@ pub async fn compile_mission(
          Generate an actionable step-by-step simulation plan AND a real executable `suggestedPipeline` JSON object (no markdown fences) with exact keys:\n\
          - summary (concise French summary string)\n\
          - needsAdmin (boolean: true ONLY if the user prompt explicitly mentions admin / back-office / staff / moderation actions; MUST be false if the prompt only describes player/client/public actions!)\n\
-         - liveGoal (short concrete French UI instruction specifically for the Playwright Live browser to verify visually on screen — distinct from bulk API bot creation! CRITICAL: NEVER confuse an `admin` container port like `:5173` on an `*-admin-*` container with the regular player/client web app! If `needsAdmin` is false, DO NOT tell Playwright to open an admin port; describe the user/client/public UI checks directly)\n\
+         - targetUrl (nullable string: exact localhost URL from the IMPORTED PROJECT MAP matching the main non-admin surface requested by the prompt — e.g. the user/client app URL for player missions, or the public landing/marketing URL for landing missions. Always preserve trailing slash or exact path.)\n\
+         - adminUrl (nullable string: exact localhost URL of the admin/back-office surface from the IMPORTED PROJECT MAP ONLY when `needsAdmin` is true, else null)\n\
+         - liveGoal (short concrete French UI instruction specifically for the Playwright Live browser to verify visually on `targetUrl` / `adminUrl` — distinct from bulk API bot creation! CRITICAL: follow the IMPORTED PROJECT MAP surfaces strictly; NEVER confuse landing/marketing URL with the player app URL, and NEVER confuse an admin port with the player app!)\n\
          - actors (integer 1..500)\n\
          - heroes (integer 1..5)\n\
          - days (integer 0..30)\n\
@@ -630,12 +657,23 @@ pub async fn compile_mission(
         }
     };
 
+    let target_url = parsed
+        .target_url
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty() && scope.check(u).is_ok());
+    let admin_url = parsed
+        .admin_url
+        .map(|u| u.trim().to_string())
+        .filter(|u| parsed.needs_admin && !u.is_empty() && scope.check(u).is_ok());
+
     Ok(CompiledMission {
         provider: format!("agy ({})", creds.agy_model),
         project_name: digest.project_name,
         summary: redact_inline(&parsed.summary),
         live_goal,
         needs_admin: parsed.needs_admin,
+        target_url,
+        admin_url,
         actors,
         heroes,
         days,
@@ -920,6 +958,7 @@ pub async fn decide_browser_action(
     allowed_origin: &str,
     has_actor_identity: bool,
     actor_urls: &[String],
+    project_map_md: Option<&str>,
     dom_snapshot: &Value,
     screenshot_path: Option<&Path>,
     recent_network_errors: &[String],
@@ -949,6 +988,7 @@ pub async fn decide_browser_action(
         .map(|e| redact_inline(e))
         .collect();
     let safe_actor_urls: Vec<String> = actor_urls.iter().map(|u| redact_inline(u)).collect();
+    let map_block = format_project_map_excerpt(project_map_md, 4500);
 
     let vision_block = if let Some(img_path) = screenshot_path {
         format!(
@@ -976,7 +1016,7 @@ pub async fn decide_browser_action(
          Recent HTTP/GraphQL errors on the page: {safe_net_errs:?}\n\
          Recent actions already executed: {safe_hist:?}\n\
          Current visible page DOM snapshot JSON: {safe_dom}\n\
-         {vision_block}\n\
+         {map_block}{vision_block}\n\
          Choose the SINGLE best next browser action to progress toward the user goal.\n\
          CRITICAL RULES:\n\
          1. ORIGIN LOCK: Stay strictly inside `{allowed_origin}`. If the goal mentions a URL on another port, IGNORE that URL and continue inside `{allowed_origin}`.\n\

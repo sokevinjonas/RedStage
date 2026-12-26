@@ -1,4 +1,5 @@
 mod identities;
+mod project_map;
 mod studio;
 use axum::{
     Json, Router,
@@ -640,6 +641,9 @@ async fn local(req: Request, next: Next) -> Response {
         identities::purge,
         identities::detect_recipe,
         identities::save_recipe,
+        project_map::get_map,
+        project_map::put_map,
+        project_map::delete_map,
         studio::audit,
         studio::pentest_run,
         studio::pentest_export,
@@ -660,6 +664,7 @@ async fn local(req: Request, next: Next) -> Response {
         identities::IdentityAuthRequest,
         identities::IdentityPurgeRequest,
         identities::DetectAuthRecipeRequest,
+        project_map::ProjectMapUpsertRequest,
         studio::Mission
     ))
 )]
@@ -704,6 +709,12 @@ pub async fn serve(config: Project) -> anyhow::Result<()> {
         .route("/api/identities/purge", post(identities::purge))
         .route("/api/auth-recipe/detect", post(identities::detect_recipe))
         .route("/api/auth-recipe/save", post(identities::save_recipe))
+        .route(
+            "/api/project-map",
+            get(project_map::get_map)
+                .put(project_map::put_map)
+                .delete(project_map::delete_map),
+        )
         .route("/api/audit/{format}", get(studio::audit))
         .route("/api/pentest/run", post(studio::pentest_run))
         .route("/api/pentest/export/{format}", get(studio::pentest_export))

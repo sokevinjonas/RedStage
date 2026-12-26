@@ -2,6 +2,7 @@ import { Results } from "./Results";
 import { Stage } from "./Stage";
 import { Audit } from "./Audit";
 import { Secrets } from "./Secrets";
+import { ProjectMapCard } from "./ProjectMap";
 import {
   ActivityHud,
   ActivityTask,
@@ -906,6 +907,10 @@ function Studio() {
                 </article>
               )}
             </>
+          )}
+
+          {(screen === "docker" || screen === "pipeline") && !pipeline && (
+            <ProjectMapCard stack={stack} onSaved={log} />
           )}
 
           <article
