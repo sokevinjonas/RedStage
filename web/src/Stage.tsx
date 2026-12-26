@@ -110,6 +110,7 @@ type PersistedStageState = {
   includeAdmin?: boolean;
   liveHeroes?: number;
   autoStartAutopilot?: boolean;
+  preAuth?: boolean;
 };
 
 function storageKey(stack: string) {
@@ -166,9 +167,9 @@ export function Stage({
     initial.aiMission,
   );
   const [aiDiagnosis, setAiDiagnosis] = useState<AiDiagnosis>();
-  const [aiBusy, setAiBusy] = useState<"" | "suggest" | "compile" | "diagnose">(
-    "",
-  );
+  const [aiBusy, setAiBusy] = useState<
+    "" | "suggest" | "compile" | "diagnose" | "script"
+  >("");
 
   // Live real-URL Playwright config
   const [targetUrl, setTargetUrl] = useState(
@@ -208,6 +209,7 @@ export function Stage({
   const [autoStartAutopilot, setAutoStartAutopilot] = useState(
     initial.autoStartAutopilot ?? true,
   );
+  const [preAuth, setPreAuth] = useState(initial.preAuth ?? true);
   const [autopilot, setAutopilot] = useState<{
     running: boolean;
     mode?: "dom" | "vision";
@@ -215,6 +217,7 @@ export function Stage({
     maxSteps?: number;
     status?: string;
     done?: boolean;
+    incomplete?: boolean;
     needsIdentity?: boolean;
     error?: string;
   }>({ running: false });
@@ -253,6 +256,7 @@ export function Stage({
         includeAdmin,
         liveHeroes,
         autoStartAutopilot,
+        preAuth,
       };
       localStorage.setItem(storageKey(stack), JSON.stringify(payload));
     } catch {
@@ -269,6 +273,7 @@ export function Stage({
     includeAdmin,
     liveHeroes,
     autoStartAutopilot,
+    preAuth,
   ]);
 
   // Sync AI tasks to global bottom-right Uncharted HUD
@@ -281,6 +286,7 @@ export function Stage({
       suggest: "Suggestions IA · Analyse projet",
       compile: "AI Director · Génération du plan",
       diagnose: "Diagnostic IA en cours",
+      script: "Script rapide · Lecture code source",
     };
     onTaskChange?.("stage-ai", {
       screen: "stage",
@@ -384,14 +390,14 @@ export function Stage({
     setAutopilot({
       running: true,
       step: 1,
-      maxSteps: 12,
+      maxSteps: 20,
       status: "Démarrage Autopilot IA (agy)…",
     });
     sendRaw({
       cmd: "autopilot_start",
       goal: goalText,
       stack,
-      maxSteps: 12,
+      maxSteps: 20,
     });
   }
 
@@ -654,6 +660,107 @@ export function Stage({
     }
   }
 
+  async function runFastCodeScript() {
+    if (!(await ensureAgyReady())) return;
+    if (!live) {
+      setMessage(
+        "Lance d’abord Playwright Live (bouton « Lancer »), puis clique « Script rapide (IA Code) ».",
+      );
+      return;
+    }
+    const activeUrl = includeAdmin && adminUrl.trim() ? adminUrl : targetUrl;
+    const goalText = resolveLiveGoalText();
+    setAiBusy("script");
+    setAutopilot({
+      running: true,
+      status: "Génération du script Playwright rapide depuis le code source…",
+    });
+    try {
+      const res = await fetch("/api/stage/generate-script", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          stack,
+          goal: goalText,
+          targetUrl: activeUrl.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (res.status === 401 && data.code === "AI_AUTH_REQUIRED") {
+        setShowAuthModal(true);
+        setAutopilot({ running: false });
+        return;
+      }
+      if (!res.ok) {
+        setAutopilot({
+          running: false,
+          error: data.error || "Impossible de générer le script rapide.",
+        });
+        return;
+      }
+      if (data.specTs) {
+        setRecordedScript(data.specTs);
+        setTab("recorder");
+      }
+      const steps: Array<{
+        action: string;
+        label?: string;
+        url?: string | null;
+        clickX?: number | null;
+        clickY?: number | null;
+        text?: string | null;
+        submit?: boolean;
+        scrollY?: number | null;
+        waitMs?: number | null;
+      }> = Array.isArray(data.steps) ? data.steps : [];
+
+      for (let i = 0; i < steps.length; i++) {
+        const st = steps[i];
+        setAutopilot({
+          running: true,
+          step: i + 1,
+          maxSteps: steps.length,
+          status: `Replay ${i + 1}/${steps.length} · ${st.label || st.action}`,
+        });
+        if (st.action === "goto" && st.url) {
+          sendRaw({ cmd: "goto", url: st.url });
+        } else if (
+          st.action === "click_xy" &&
+          typeof st.clickX === "number" &&
+          typeof st.clickY === "number"
+        ) {
+          sendRaw({ cmd: "click", x: st.clickX, y: st.clickY });
+        } else if (st.action === "type" && typeof st.text === "string") {
+          sendRaw({
+            cmd: "type",
+            text: st.text,
+            submit: Boolean(st.submit),
+            replace: true,
+          });
+        } else if (st.action === "scroll") {
+          sendRaw({ cmd: "scroll", dy: st.scrollY ?? 420 });
+        }
+        await new Promise((r) => setTimeout(r, st.waitMs ?? 650));
+      }
+      setAutopilot({
+        running: false,
+        done: true,
+        step: steps.length,
+        maxSteps: steps.length,
+        status: `Script rapide exécuté (${steps.length} étapes · ${
+          data.sourceUsed ? "code source local" : "Carte .md"
+        }) — .spec.ts disponible dans l’onglet Script.`,
+      });
+    } catch {
+      setAutopilot({
+        running: false,
+        error: "Erreur réseau pendant la génération du script rapide.",
+      });
+    } finally {
+      setAiBusy("");
+    }
+  }
+
   function startLiveReal() {
     setLive(true);
     setMessage("Démarrage des contextes Chromium sur tes URLs locales…");
@@ -672,7 +779,9 @@ export function Stage({
       heroes: String(liveHeroes),
       days: "0",
       targetUrl: targetUrl.trim(),
+      stack,
     });
+    if (preAuth) qs.set("preAuth", "true");
     if (includeAdmin && adminUrl.trim()) qs.set("adminUrl", adminUrl.trim());
 
     const ws = new WebSocket(
@@ -698,7 +807,7 @@ export function Stage({
           setAutopilot({
             running: true,
             step: 1,
-            maxSteps: 12,
+            maxSteps: 20,
             status: "Autopilot IA démarré automatiquement…",
           });
           ws.send(
@@ -706,7 +815,7 @@ export function Stage({
               cmd: "autopilot_start",
               goal: goalText,
               stack,
-              maxSteps: 12,
+              maxSteps: 20,
             }),
           );
         }
@@ -1450,7 +1559,8 @@ export function Stage({
             <div className="monitorStrip">
               <button
                 type="button"
-                className="miniBtn"
+                className="miniBtn presetBtn"
+                aria-pressed={!includeAdmin && targetUrl.includes(":8090")}
                 disabled={live}
                 onClick={() => {
                   setTargetUrl("http://127.0.0.1:8090/");
@@ -1462,7 +1572,8 @@ export function Stage({
               </button>
               <button
                 type="button"
-                className="miniBtn"
+                className="miniBtn presetBtn"
+                aria-pressed={!includeAdmin && targetUrl.includes(":8080")}
                 disabled={live}
                 onClick={() => {
                   setTargetUrl("http://127.0.0.1:8080/");
@@ -1474,7 +1585,8 @@ export function Stage({
               </button>
               <button
                 type="button"
-                className="miniBtn"
+                className="miniBtn presetBtn"
+                aria-pressed={includeAdmin}
                 disabled={live}
                 onClick={() => {
                   setTargetUrl("http://127.0.0.1:8090/");
@@ -1505,6 +1617,15 @@ export function Stage({
                 />
                 Acteur Admin
               </label>
+              <label className="stripCheck" title="Authentifie le compte via l’API (AuthRecipe) en ~1 s et injecte la session dans Playwright">
+                <input
+                  type="checkbox"
+                  checked={preAuth}
+                  disabled={live}
+                  onChange={(e) => setPreAuth(e.target.checked)}
+                />
+                Pre-Auth API
+              </label>
               <label className="stripCheck">
                 <input
                   type="checkbox"
@@ -1513,6 +1634,20 @@ export function Stage({
                 />
                 Autopilot IA auto
               </label>
+              {live && (
+                <button
+                  type="button"
+                  className="miniBtn"
+                  disabled={!!aiBusy}
+                  onClick={runFastCodeScript}
+                  title="Lit le code source local 1 seule fois (lecture seule) et exécute tout le parcours rapidement"
+                >
+                  <Zap />
+                  {aiBusy === "script"
+                    ? "Génération…"
+                    : "Script rapide (IA Code)"}
+                </button>
+              )}
               <button
                 type="button"
                 className="miniBtn"
@@ -1589,9 +1724,11 @@ export function Stage({
               className={
                 autopilot.error
                   ? "autopilotBanner is-error"
-                  : autopilot.running
-                    ? "autopilotBanner is-running"
-                    : "autopilotBanner"
+                  : autopilot.incomplete
+                    ? "autopilotBanner is-warn"
+                    : autopilot.running
+                      ? "autopilotBanner is-running"
+                      : "autopilotBanner"
               }
               role="status"
             >
@@ -1602,6 +1739,15 @@ export function Stage({
               <span style={{ flex: 1 }}>
                 {autopilot.error || autopilot.status}
               </span>
+              {autopilot.incomplete && live && !autopilot.running && (
+                <button
+                  type="button"
+                  className="miniBtn"
+                  onClick={startAutopilot}
+                >
+                  <Play /> Continuer
+                </button>
+              )}
               {autopilot.needsIdentity && (
                 <button
                   type="button"

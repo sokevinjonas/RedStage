@@ -83,7 +83,7 @@ type RecordedStep = {
 
 type CommandItem =
   | { cmd: "click"; x: number; y: number }
-  | { cmd: "type"; text: string; submit?: boolean }
+  | { cmd: "type"; text: string; submit?: boolean; replace?: boolean; masked?: boolean }
   | { cmd: "goto"; url: string }
   | { cmd: "scroll"; dy: number }
   | { cmd: "viewport"; preset: "mobile" | "desktop" }
@@ -94,7 +94,13 @@ type CommandItem =
   | { cmd: "inspect_dom" }
   | { cmd: "click_el"; id: number; label?: string }
   | { cmd: "fill_el"; id: number; value: string; submit?: boolean; masked?: boolean }
-  | { cmd: "select_el"; id: number; value: string };
+  | { cmd: "select_el"; id: number; value: string }
+  | {
+      cmd: "seed_session";
+      cookies?: Array<{ name: string; value: string }>;
+      localStorage?: Record<string, string>;
+      reload?: boolean;
+    };
 
 const queue: CommandItem[] = [];
 const recorded: RecordedStep[] = [];
@@ -136,7 +142,13 @@ inputs.on("line", (rawLine) => {
         }
       } else if (cmd === "type") {
         const text = String(msg.text ?? "").slice(0, 200);
-        queue.push({ cmd: "type", text, submit: Boolean(msg.submit) });
+        queue.push({
+          cmd: "type",
+          text,
+          submit: Boolean(msg.submit),
+          replace: Boolean(msg.replace),
+          masked: Boolean(msg.masked),
+        });
       } else if (cmd === "goto") {
         const url = String(msg.url ?? "");
         if (isLocalUrl(url)) queue.push({ cmd: "goto", url });
@@ -186,6 +198,28 @@ inputs.on("line", (rawLine) => {
             value: String(msg.value ?? "").slice(0, 120),
           });
         }
+      } else if (cmd === "seed_session") {
+        const cookies = Array.isArray(msg.cookies)
+          ? msg.cookies
+              .filter(
+                (c): c is { name: string; value: string } =>
+                  Boolean(c) &&
+                  typeof c === "object" &&
+                  typeof (c as { name?: unknown }).name === "string" &&
+                  typeof (c as { value?: unknown }).value === "string",
+              )
+              .slice(0, 20)
+          : undefined;
+        const ls =
+          msg.localStorage && typeof msg.localStorage === "object"
+            ? (msg.localStorage as Record<string, string>)
+            : undefined;
+        queue.push({
+          cmd: "seed_session",
+          cookies,
+          localStorage: ls,
+          reload: msg.reload !== false,
+        });
       }
       return;
     } catch {
@@ -518,9 +552,15 @@ async function runLiveMode(browser: Awaited<ReturnType<typeof chromium.launch>>,
             return el?.type === "password";
           })
           .catch(() => false);
+        if (item.replace) {
+          // Always clear the active input cleanly (including Canvas/Wasm Compose inputs) before typing.
+          await page.keyboard.press("ControlOrMeta+a").catch(() => {});
+          await page.keyboard.press("Backspace").catch(() => {});
+          await page.waitForTimeout(80);
+        }
         await page.keyboard.type(item.text, { delay: 15 });
         if (item.submit) await page.keyboard.press("Enter");
-        const safeText = isPassword ? "***REDACTED***" : redactText(item.text);
+        const safeText = isPassword || item.masked ? "***REDACTED***" : redactText(item.text);
         pushRecorded(
           selected,
           "type",
@@ -536,8 +576,10 @@ async function runLiveMode(browser: Awaited<ReturnType<typeof chromium.launch>>,
       } else if (item.cmd === "viewport") {
         const nextVp =
           item.preset === "desktop" ? { width: 1440, height: 900 } : { width: 390, height: 844 };
-        await page.setViewportSize(nextVp);
-        send({ log: `Acteur ${selected} · viewport ${nextVp.width}×${nextVp.height}` });
+        if (vp.width !== nextVp.width || vp.height !== nextVp.height) {
+          await page.setViewportSize(nextVp);
+          send({ log: `Acteur ${selected} · viewport ${nextVp.width}×${nextVp.height}` });
+        }
       } else if (item.cmd === "aria") {
         try {
           const snap = await page.locator("body").ariaSnapshot();
@@ -810,6 +852,66 @@ async function runLiveMode(browser: Awaited<ReturnType<typeof chromium.launch>>,
         } catch (err) {
           send({
             log: `[AUTOPILOT] Acteur ${selected} · Échec sélection #${item.id} : ${redactText(String(err)).slice(0, 110)}`,
+          });
+        }
+      } else if (item.cmd === "seed_session") {
+        // Inject pre-authenticated cookies & localStorage privately without logging secret values!
+        try {
+          const curUrl = page.url();
+          let hostname = "127.0.0.1";
+          try {
+            hostname = new URL(curUrl).hostname;
+          } catch {
+            // keep default loopback
+          }
+          const isLoopback = hostname === "127.0.0.1" || hostname === "localhost";
+          if (item.cookies && item.cookies.length > 0) {
+            const cookiePayload: Array<{
+              name: string;
+              value: string;
+              domain: string;
+              path: string;
+            }> = [];
+            for (const c of item.cookies) {
+              cookiePayload.push({
+                name: c.name,
+                value: c.value,
+                domain: hostname,
+                path: "/",
+              });
+              if (isLoopback) {
+                const alt = hostname === "127.0.0.1" ? "localhost" : "127.0.0.1";
+                cookiePayload.push({
+                  name: c.name,
+                  value: c.value,
+                  domain: alt,
+                  path: "/",
+                });
+              }
+            }
+            await page.context().addCookies(cookiePayload);
+          }
+          if (item.localStorage && Object.keys(item.localStorage).length > 0) {
+            const entries = item.localStorage;
+            await page.evaluate((kv) => {
+              for (const [k, v] of Object.entries(kv)) {
+                try {
+                  localStorage.setItem(k, String(v));
+                } catch {
+                  // ignore storage errors
+                }
+              }
+            }, entries);
+          }
+          if (item.reload && isLocalUrl(curUrl)) {
+            await page.reload({ waitUntil: "domcontentloaded", timeout: 15_000 }).catch(() => {});
+          }
+          send({
+            log: `[PRE-AUTH] Acteur ${selected} · session API injectée (${item.cookies?.length ?? 0} cookie(s), ${Object.keys(item.localStorage ?? {}).length} clé(s) storage)`,
+          });
+        } catch (err) {
+          send({
+            log: `[PRE-AUTH] Acteur ${selected} · injection échouée : ${redactText(String(err)).slice(0, 120)}`,
           });
         }
       }

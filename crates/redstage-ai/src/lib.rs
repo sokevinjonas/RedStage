@@ -996,8 +996,9 @@ pub async fn decide_browser_action(
              READ the live browser screenshot file `{}` first!\n\
              Because there are NO standard HTML DOM buttons, you MUST pilot the UI visually using:\n\
              - `\"action\": \"click_xy\"` with normalized `\"clickX\"` (0.0..1.0 left→right) and `\"clickY\"` (0.0..1.0 top→bottom) pointing right at the center of the visible button/tab/input/link, plus a concise `\"label\"`.\n\
-             - `\"action\": \"type_text\"` with `\"value\"` (use allowed placeholders if typing auth fields) and optional `\"submit\": true` ONLY AFTER you clicked an input field in the previous step.\n\
-             - `\"action\": \"scroll\"` with `\"scrollY\"` to explore lower sections.\n",
+             - `\"action\": \"type_text\"` with `\"value\"` (use allowed placeholders if typing auth fields) and optional `\"submit\": true` ONLY AFTER you clicked an input field in the previous step. RedStage automatically clears the active input before typing to prevent duplicated text.\n\
+             - `\"action\": \"scroll\"` with `\"scrollY\"` to explore lower sections.\n\
+             - Do NOT switch tabs away from PIN login unless the PIN field clearly rejects keyboard input after clicking its exact center; verify the screenshot carefully first.\n",
             img_path.display()
         )
     } else {
@@ -1050,6 +1051,158 @@ pub async fn decide_browser_action(
     }
     decision.reason = redact_inline(&decision.reason);
     Ok(decision)
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct FastScriptStep {
+    /// One of: `goto`, `click_xy`, `type`, `scroll`, `wait`, `assert_url`.
+    pub action: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub click_x: Option<f64>,
+    #[serde(default)]
+    pub click_y: Option<f64>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub submit: bool,
+    #[serde(default)]
+    pub scroll_y: Option<i32>,
+    #[serde(default)]
+    pub wait_ms: Option<u64>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct FastScriptResult {
+    pub provider: String,
+    pub summary: String,
+    pub source_used: bool,
+    pub steps: Vec<FastScriptStep>,
+    pub spec_ts: String,
+}
+
+/// One-shot Source-Code Playwright Generator (`agy --add-dir <project_root>`, strictly READ-ONLY).
+/// Generates BOTH a typed replayable action sequence (`steps`) for the live Playwright monitor
+/// AND an exportable `specTs` Playwright test file — 10x faster than step-by-step Vision calls.
+#[allow(clippy::too_many_arguments)]
+pub async fn generate_fast_script(
+    project: &Project,
+    goal: &str,
+    target_url: &str,
+    project_root: Option<&Path>,
+    project_map_md: Option<&str>,
+    creds: &AiCredentials,
+) -> Result<FastScriptResult> {
+    ensure!(
+        project.cli.allowlist.iter().any(|s| s == "gemini-plan"),
+        "Fournisseur IA désactivé"
+    );
+    let scope = Scope::local_only(60);
+    scope
+        .check(target_url)
+        .with_context(|| format!("URL refusée par Scope Guard : {target_url}"))?;
+
+    let safe_goal = redact_inline(goal);
+    let map_block = format_project_map_excerpt(project_map_md, 7000);
+    let source_note = if let Some(root) = project_root {
+        format!(
+            "Local project source directory attached READ-ONLY: `{}`.\n\
+             Inspect routes, navigation bars, screens, buttons, and auth flow inside this directory to build an accurate, fast Playwright flow. NEVER modify, create, or delete any file in that directory!\n",
+            root.display()
+        )
+    } else {
+        "No local source directory available (remote/black-box mode). Rely strictly on the imported Project Map below.\n".to_string()
+    };
+
+    let ai_prompt = format!(
+        "You are RedStage Playwright Script Engineer.\n\
+         {source_note}\
+         Target origin (STRICT ORIGIN LOCK): {target_url}\n\
+         User goal (French): {safe_goal}\n\
+         {map_block}\n\
+         Produce a single concise, fast, deterministic Playwright flow (max 20 steps) that stays strictly inside `{target_url}`'s origin.\n\
+         NOTE: RedStage may pre-authenticate the session via cookies/localStorage before replay, so focus steps on navigating the target screens and menus.\n\
+         Return STRICTLY one valid JSON object (no markdown fences) with exact keys:\n\
+         - summary (concise French summary)\n\
+         - steps (array of objects: {{\"action\":\"goto|click_xy|type|scroll|wait\",\"label\":\"short French description\",\"url\":null|string,\"clickX\":null|float,\"clickY\":null|float,\"text\":null|string,\"submit\":false,\"scrollY\":null|int,\"waitMs\":null|int}})\n\
+         - specTs (clean exportable TypeScript `@playwright/test` file matching the flow, using placeholders like `{{{{identifier}}}}` instead of any real secrets).\n\
+         ALL `goto` URLs MUST stay on `{target_url}`'s exact host and port. NEVER output real passwords or tokens."
+    );
+
+    let raw = invoke_agy_with_dir(&ai_prompt, project_root, creds).await?;
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RawFastScript {
+        summary: String,
+        #[serde(default)]
+        steps: Vec<FastScriptStep>,
+        #[serde(default)]
+        spec_ts: String,
+    }
+    let parsed: RawFastScript =
+        serde_json::from_str(&raw).context("Format de script rapide Antigravity invalide")?;
+    ensure!(
+        !parsed.steps.is_empty(),
+        "Antigravity n'a généré aucune étape exécutable"
+    );
+
+    let target_origin = target_url
+        .split_once("://")
+        .and_then(|(sch, rest)| {
+            rest.split(['/', '?', '#'])
+                .next()
+                .map(|a| format!("{}://{}", sch.to_lowercase(), a.to_lowercase()))
+        })
+        .unwrap_or_default();
+
+    let mut clean_steps = Vec::new();
+    for mut st in parsed.steps.into_iter().take(25) {
+        st.action = st.action.trim().to_lowercase();
+        st.label = redact_inline(&st.label);
+        if let Some(ref u) = st.url {
+            if scope.check(u).is_err() {
+                continue;
+            }
+            let dest_origin = u
+                .split_once("://")
+                .and_then(|(sch, rest)| {
+                    rest.split(['/', '?', '#'])
+                        .next()
+                        .map(|a| format!("{}://{}", sch.to_lowercase(), a.to_lowercase()))
+                })
+                .unwrap_or_default();
+            if !target_origin.is_empty() && dest_origin != target_origin {
+                continue;
+            }
+        }
+        if let Some(x) = st.click_x {
+            st.click_x = Some(x.clamp(0.01, 0.99));
+        }
+        if let Some(y) = st.click_y {
+            st.click_y = Some(y.clamp(0.01, 0.99));
+        }
+        if let Some(ms) = st.wait_ms {
+            st.wait_ms = Some(ms.clamp(100, 5000));
+        }
+        clean_steps.push(st);
+    }
+    ensure!(
+        !clean_steps.is_empty(),
+        "Aucune étape valide conservée après validation Origin Lock"
+    );
+
+    Ok(FastScriptResult {
+        provider: format!("agy ({})", creds.agy_model),
+        summary: redact_inline(&parsed.summary),
+        source_used: project_root.is_some(),
+        steps: clean_steps,
+        spec_ts: redact_inline(&parsed.spec_ts),
+    })
 }
 
 #[cfg(test)]

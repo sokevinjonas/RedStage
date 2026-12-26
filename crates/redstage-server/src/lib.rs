@@ -647,7 +647,8 @@ async fn local(req: Request, next: Next) -> Response {
         studio::audit,
         studio::pentest_run,
         studio::pentest_export,
-        studio::stage
+        studio::stage,
+        studio::generate_script
     ),
     components(schemas(
         Pipeline,
@@ -657,6 +658,7 @@ async fn local(req: Request, next: Next) -> Response {
         studio::AiSuggestRequest,
         studio::AiCompileRequest,
         studio::AiDiagnoseRequest,
+        studio::GenerateScriptRequest,
         studio::SecretsUpdateRequest,
         studio::TestAiRequest,
         identities::IdentityUpsertRequest,
@@ -718,6 +720,7 @@ pub async fn serve(config: Project) -> anyhow::Result<()> {
         .route("/api/audit/{format}", get(studio::audit))
         .route("/api/pentest/run", post(studio::pentest_run))
         .route("/api/pentest/export/{format}", get(studio::pentest_export))
+        .route("/api/stage/generate-script", post(studio::generate_script))
         .route("/ws/stage", get(studio::stage))
         .route("/api/project", get(project))
         .route("/api/docker", get(docker))

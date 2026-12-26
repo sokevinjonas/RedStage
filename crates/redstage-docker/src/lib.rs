@@ -257,6 +257,47 @@ pub async fn wait_for_dev_otp(
     since_unix: i64,
     timeout_secs: u64,
 ) -> Result<String> {
+    wait_for_dev_otp_inner(
+        container,
+        identifier,
+        pattern,
+        since_unix,
+        timeout_secs,
+        false,
+    )
+    .await
+}
+
+/// Interactive single-actor OTP capture: prefers exact `identifier` match, and if no exact match
+/// appears within 3 seconds while a valid OTP log line DID arrive after `since_unix`, falls back
+/// to the most recent OTP line (prevents timeouts when Vision typing slightly altered an email).
+/// NEVER used for parallel multi-bot waves where strict exact matching is mandatory.
+pub async fn wait_for_dev_otp_interactive(
+    container: &str,
+    identifier: &str,
+    pattern: &str,
+    since_unix: i64,
+    timeout_secs: u64,
+) -> Result<String> {
+    wait_for_dev_otp_inner(
+        container,
+        identifier,
+        pattern,
+        since_unix,
+        timeout_secs,
+        true,
+    )
+    .await
+}
+
+async fn wait_for_dev_otp_inner(
+    container: &str,
+    identifier: &str,
+    pattern: &str,
+    since_unix: i64,
+    timeout_secs: u64,
+    allow_recent_fallback: bool,
+) -> Result<String> {
     ensure!(
         !container.is_empty()
             && container
@@ -275,6 +316,9 @@ pub async fn wait_for_dev_otp(
         .build();
     let mut stream = docker.logs(container, Some(options));
     let deadline = Duration::from_secs(timeout_secs.clamp(3, 45));
+    let mut fallback_code: Option<String> = None;
+    let fallback_wait = Duration::from_secs(3);
+    let start = tokio::time::Instant::now();
 
     let found = timeout(deadline, async move {
         while let Some(chunk) = stream.next().await {
@@ -283,19 +327,31 @@ pub async fn wait_for_dev_otp(
             };
             let clean = redstage_core::strip_ansi(&msg.to_string());
             let lower = clean.to_lowercase();
-            if !ident_lower.is_empty() && !lower.contains(&ident_lower) {
+            let Some(cap) = re.captures(&clean) else {
+                continue;
+            };
+            let Some(m) = cap.get(1) else {
+                continue;
+            };
+            let code = m.as_str().trim().to_string();
+            if code.is_empty() {
                 continue;
             }
-            if let Some(cap) = re.captures(&clean)
-                && let Some(m) = cap.get(1)
-            {
-                let code = m.as_str().trim().to_string();
-                if !code.is_empty() {
-                    return Some(code);
+            if ident_lower.is_empty() || lower.contains(&ident_lower) {
+                return Some(code);
+            }
+            if allow_recent_fallback {
+                fallback_code = Some(code);
+                if start.elapsed() >= fallback_wait {
+                    return fallback_code;
                 }
             }
         }
-        None
+        if allow_recent_fallback {
+            fallback_code
+        } else {
+            None
+        }
     })
     .await
     .map_err(|_| {

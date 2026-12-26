@@ -983,6 +983,11 @@ header .headActions {
   border-color: #f5c2cb;
   color: #c81e3a;
 }
+.autopilotBanner.is-warn {
+  background: #fffbeb;
+  border-color: #fde68a;
+  color: #92400e;
+}
 
 /* Keep-Alive panes: preserve all mounted state seamlessly */
 .keepAlivePane {
@@ -1245,6 +1250,11 @@ header .headActions {
 .monitorStrip .miniBtn {
   padding: 5px 8px;
   font-size: 11.5px;
+}
+.monitorStrip .presetBtn[aria-pressed="true"] {
+  background: #14171d;
+  color: #ffffff;
+  border-color: #14171d;
 }
 .stripInlineField {
   display: inline-flex;

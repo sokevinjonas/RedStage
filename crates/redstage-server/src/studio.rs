@@ -515,6 +515,66 @@ pub struct Options {
     target_url: Option<String>,
     #[serde(default)]
     admin_url: Option<String>,
+    #[serde(default)]
+    pre_auth: bool,
+    #[serde(default)]
+    stack: Option<String>,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerateScriptRequest {
+    #[serde(default)]
+    pub stack: Option<String>,
+    pub goal: String,
+    pub target_url: String,
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/stage/generate-script",
+    request_body = GenerateScriptRequest,
+    responses((status = 200, body = Object), (status = 400), (status = 401))
+)]
+pub async fn generate_script(
+    State(app): State<App>,
+    Json(req): Json<GenerateScriptRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let creds = load_ai_credentials().await;
+    let resolved = resolve_root(&app, req.stack.as_deref(), None).await;
+    let ws = req
+        .stack
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| resolved.as_ref().map(|(n, _)| n.clone()))
+        .unwrap_or_else(|| app.project.project.clone());
+    let map_md = redstage_store::get_project_map(ws.clone())
+        .await
+        .ok()
+        .flatten()
+        .map(|m| m.content);
+    let root_opt = resolved.map(|(_, r)| r);
+    let res = redstage_ai::generate_fast_script(
+        &app.project,
+        &req.goal,
+        &req.target_url,
+        root_opt.as_deref(),
+        map_md.as_deref(),
+        &creds,
+    )
+    .await
+    .map_err(map_ai_error)?;
+    let _ = app.events.send(format!(
+        "[FAST-SCRIPT] {} étape(s) générée(s) ({})",
+        res.steps.len(),
+        if res.source_used {
+            "avec code source local"
+        } else {
+            "via Carte .md"
+        }
+    ));
+    Ok(Json(json!(res)))
 }
 
 fn default_heroes() -> u8 {
@@ -698,6 +758,11 @@ async fn bridge(
     let target_arg = options.target_url.unwrap_or_default();
     let admin_arg = options.admin_url.unwrap_or_default();
     let has_admin_slot = !admin_arg.trim().is_empty();
+    let pre_auth_enabled = options.pre_auth && live_mode;
+    let stack_for_auth = options
+        .stack
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| app.project.project.clone());
     let target_origin = origin_of(&target_arg).unwrap_or_default();
     let admin_origin = origin_of(&admin_arg).unwrap_or_else(|| target_origin.clone());
     let mut child = tokio::process::Command::new("node")
@@ -733,6 +798,112 @@ async fn bridge(
     let recent_net_errors: Arc<Mutex<Vec<String>>> = Default::default();
     let mut autopilot_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut done = false;
+
+    // Pre-Auth Fast-Track: authenticate the primary actor via API (AuthRecipe) in ~1 s
+    // and inject cookies/localStorage privately into Playwright over stdin (ZERO raw secrets logged).
+    if pre_auth_enabled {
+        let tx_events = events.clone();
+        let tx_cmd = auto_cmd_tx.clone();
+        let tx_ui = ui_tx.clone();
+        let ws = stack_for_auth.clone();
+        tokio::spawn(async move {
+            let Ok(Some(recipe)) = redstage_store::get_auth_recipe(ws.clone()).await else {
+                let _ = tx_events.send(
+                    "[PRE-AUTH] Aucune recette Auth trouvée — ouvre l'app normalement.".into(),
+                );
+                return;
+            };
+            let list = redstage_store::list_identities(ws.clone())
+                .await
+                .unwrap_or_default();
+            let chosen = if has_admin_slot {
+                list.into_iter().find(|i| {
+                    matches!(
+                        i.role.to_lowercase().as_str(),
+                        "admin" | "superadmin" | "privileged" | "staff"
+                    )
+                })
+            } else {
+                list.into_iter().find(|i| {
+                    !matches!(
+                        i.role.to_lowercase().as_str(),
+                        "admin" | "superadmin" | "privileged" | "staff"
+                    )
+                })
+            };
+            let Some(identity) = chosen else {
+                let _ = tx_events.send(
+                    "[PRE-AUTH] Aucune identité correspondante dans le pool Secrets & Clés.".into(),
+                );
+                return;
+            };
+            let scope = redstage_core::Scope::local_only(60);
+            match redstage_swarm::ensure_fresh_identity(
+                &recipe,
+                &identity,
+                &scope,
+                Some(&tx_events),
+                false,
+            )
+            .await
+            {
+                Ok((fresh, _)) => {
+                    let _ = redstage_store::upsert_identity(fresh.clone()).await;
+                    let cookies: Vec<Value> = fresh
+                        .session
+                        .cookies
+                        .iter()
+                        .map(|(k, v)| json!({"name": k, "value": v}))
+                        .collect();
+                    let mut storage = serde_json::Map::new();
+                    if let Some(tok) = fresh
+                        .session
+                        .access_token
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        storage.insert("accessToken".into(), json!(tok));
+                        storage.insert("token".into(), json!(tok));
+                    }
+                    if let Some(rt) = fresh
+                        .session
+                        .refresh_token
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        storage.insert("refreshToken".into(), json!(rt));
+                    }
+                    let cookie_n = cookies.len();
+                    let storage_n = storage.len();
+                    let _ = tx_cmd.send(
+                        json!({
+                            "cmd": "seed_session",
+                            "cookies": cookies,
+                            "localStorage": storage,
+                            "reload": true
+                        })
+                        .to_string(),
+                    );
+                    let _ = tx_ui.send(
+                        json!({
+                            "autopilot": {
+                                "running": false,
+                                "status": format!(
+                                    "Pre-Auth API réussi ({}) · {} cookie(s), {} clé(s) storage injectés.",
+                                    fresh.label, cookie_n, storage_n
+                                )
+                            }
+                        })
+                        .to_string(),
+                    );
+                }
+                Err(err) => {
+                    let msg = redstage_core::redact_inline(&err.to_string());
+                    let _ = tx_events.send(format!("[PRE-AUTH] Échec · {msg}"));
+                }
+            }
+        });
+    }
 
     loop {
         tokio::select! {
@@ -837,11 +1008,11 @@ async fn bridge(
                                         .filter(|s| !s.trim().is_empty())
                                         .unwrap_or(&app.project.project)
                                         .to_string();
-                                    let max_steps = parsed
+                let max_steps = parsed
                                         .get("maxSteps")
                                         .and_then(Value::as_u64)
-                                        .unwrap_or(12)
-                                        .clamp(1, 20) as usize;
+                                        .unwrap_or(20)
+                                        .clamp(1, 30) as usize;
                                     autopilot_task = Some(tokio::spawn(run_autopilot_loop(
                                         app.clone(),
                                         stack_name,
@@ -1283,7 +1454,7 @@ async fn run_autopilot_loop(
                         && !otp_cfg.docker_container.trim().is_empty()
                     {
                         let ident_match = identity.map(|i| i.identifier.as_str()).unwrap_or("");
-                        if let Ok(code) = redstage_docker::wait_for_dev_otp(
+                        if let Ok(code) = redstage_docker::wait_for_dev_otp_interactive(
                             &otp_cfg.docker_container,
                             ident_match,
                             &otp_cfg.regex,
@@ -1382,8 +1553,16 @@ async fn run_autopilot_loop(
                     "[AUTOPILOT-VISION] Saisie clavier ({})",
                     if masked { "***REDACTED***" } else { "texte" }
                 ));
-                let _ = auto_cmd_tx
-                    .send(json!({"cmd":"type","text":val,"submit":decision.submit}).to_string());
+                let _ = auto_cmd_tx.send(
+                    json!({
+                        "cmd": "type",
+                        "text": val,
+                        "submit": decision.submit,
+                        "replace": true,
+                        "masked": masked
+                    })
+                    .to_string(),
+                );
             }
             "select" => {
                 if let (Some(el_id), Some(val)) = (decision.element_id, decision.value) {
@@ -1432,7 +1611,7 @@ async fn run_autopilot_loop(
                 })
                 .to_string(),
             );
-            if let Ok(code) = redstage_docker::wait_for_dev_otp(
+            if let Ok(code) = redstage_docker::wait_for_dev_otp_interactive(
                 &otp_cfg.docker_container,
                 ident_match,
                 &otp_cfg.regex,
@@ -1456,14 +1635,19 @@ async fn run_autopilot_loop(
         tokio::time::sleep(Duration::from_millis(1200)).await;
     }
 
+    let msg = format!(
+        "Limite d'étapes atteinte ({max_steps}/{max_steps}) — objectif non terminé. Clique « Continuer » pour poursuivre."
+    );
+    let _ = app.events.send(format!("[AUTOPILOT] {msg}"));
     let _ = ui_tx.send(
         json!({
             "autopilot": {
                 "running": false,
-                "done": true,
+                "done": false,
+                "incomplete": true,
                 "step": max_steps,
                 "maxSteps": max_steps,
-                "status": format!("Autopilot terminé ({max_steps} étapes exécutées).")
+                "status": msg
             }
         })
         .to_string(),
